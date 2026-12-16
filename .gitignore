@@ -16,6 +16,10 @@ htmlcov/
 # Node
 node_modules/
 dist/
+dist-server/
+dist-desktop/
+frontend/dist/
+release/
 
 # Editors and operating systems
 .vscode/

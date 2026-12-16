@@ -700,11 +700,13 @@ export function DigitalFootprintPage() {
                       <td><span className="ai-ioc-type">{item.type}</span></td>
                       <td className="mono-cell">{item.value}</td>
                       <td>
-                        {item.cases.map((c) => (
-                          <Link key={c} className="case-id case-title-link" to={`/cases/${c}`} style={{ marginRight: 8 }}>
-                            {c}
-                          </Link>
-                        ))}
+                        <div className="ioc-case-links">
+                          {item.cases.map((c) => (
+                            <Link key={c} className="case-id case-title-link" to={`/cases/${c}`}>
+                              {c}
+                            </Link>
+                          ))}
+                        </div>
                       </td>
                       <td>{item.sources.join(", ")}</td>
                       <td className="mono-cell">{item.occurrences}</td>

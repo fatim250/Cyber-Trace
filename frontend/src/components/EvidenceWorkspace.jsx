@@ -224,7 +224,7 @@ export function EvidenceWorkspace({ defaultTab = "repository" }) {
         <div>
           <span className="eyebrow">EVIDENCE MANAGEMENT</span>
           <h1>{pageTitle}</h1>
-          <p>Register forensic artifacts, compute or verify SHA-256 digests, and maintain an auditable chain of custody.</p>
+          <p>Register forensic artifacts, compare SHA-256 digests against registered expected hashes (bit-level integrity only), and maintain an auditable chain of custody.</p>
         </div>
         <div className="page-heading-actions">
           <button
@@ -425,6 +425,16 @@ export function EvidenceWorkspace({ defaultTab = "repository" }) {
               </div>
             </>
           )}
+        </section>
+      ) : loading ? (
+        <div className="panel case-loading">Loading chain-of-custody ledgers…</div>
+      ) : evidence.length === 0 ? (
+        <section className="panel">
+          <div className="case-empty">
+            <span className="empty-state-mark"><Icon name="evidence" size={18} /></span>
+            <strong>No custody chains match</strong>
+            <p>Register an evidence artifact or clear your search filter to inspect chain-of-custody handoffs.</p>
+          </div>
         </section>
       ) : (
         <div className="custody-grid">

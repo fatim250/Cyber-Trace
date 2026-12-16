@@ -177,6 +177,10 @@ function createInMemoryRepository() {
   ];
 
   const repo: CyberTraceRepository = {
+    async checkReadiness() {},
+
+    async recordAuditEvent() {},
+
     async syncAuthenticatedUser(input) {
       const found = principals.get(input.uid);
       if (!found) {

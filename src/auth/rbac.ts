@@ -1,4 +1,4 @@
-import type { NextFunction, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 
 export const RBAC_ROLES = [
   "Admin",
@@ -59,20 +59,22 @@ export interface AuthenticatedPrincipal {
 }
 
 export function requirePermission(permission: Permission) {
-  return (req: { auth?: AuthenticatedPrincipal }, res: Response, next: NextFunction) => {
+  return (req: Request & { auth?: AuthenticatedPrincipal }, res: Response, next: NextFunction): void => {
     if (!req.auth) {
-      return res.status(401).json({
+      res.status(401).json({
         error: { code: "unauthorized", message: "Authentication required." },
       });
+      return;
     }
     if (!hasPermission(req.auth.rbacRole, permission)) {
-      return res.status(403).json({
+      res.status(403).json({
         error: {
           code: "forbidden",
           message: `Your role (${req.auth.rbacRole}) does not have permission to perform this action.`,
         },
       });
+      return;
     }
-    return next();
+    next();
   };
 }

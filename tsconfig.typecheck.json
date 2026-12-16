@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "server.ts",
+    "src/**/*.ts",
+    "server/assistant.js",
+    "server/tests/**/*.ts"
+  ]
+}

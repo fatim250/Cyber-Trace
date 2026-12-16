@@ -3,15 +3,20 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "main": "dist-desktop/main.js",
   "workspaces": [
     "frontend"
   ],
   "scripts": {
     "dev": "node server.ts",
     "build:frontend": "npm --workspace=frontend run build",
-    "build": "npm run build:frontend",
+    "build:backend": "tsc -p tsconfig.json",
+    "build:desktop": "tsc -p desktop/tsconfig.json",
+    "build": "npm run build:frontend && npm run build:backend && npm run build:desktop",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "typecheck:desktop": "tsc -p desktop/tsconfig.json --noEmit",
     "start": "node server.ts",
-    "lint": "node --check server.ts && node --check src/app.ts && node --check src/db/schema.ts && node --check src/db/repository.ts && node --check src/middleware/auth.ts && node --check src/auth/rbac.ts && node --check src/services/iocExport.ts && node --check server/assistant.js",
+    "lint": "node --check server.ts && node --check src/app.ts && node --check src/db/index.ts && node --check src/db/schema.ts && node --check src/db/repository.ts && node --check src/middleware/auth.ts && node --check src/middleware/security.ts && node --check src/validation/schemas.ts && node --check src/auth/rbac.ts && node --check src/services/iocExport.ts && node --check server/assistant.js",
     "test": "node --test server/tests/*.test.ts"
   },
   "dependencies": {
@@ -25,5 +30,12 @@
     "firebase-admin": "^14.5.1",
     "pg": "^8.23.1",
     "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.0.2"
   }
 }

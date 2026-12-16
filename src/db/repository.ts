@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, ilike, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, sql } from "drizzle-orm";
 
 import { normalizeRbacRole, type AuthenticatedPrincipal, type RbacRole } from "../auth/rbac.ts";
 import { db } from "./index.ts";
@@ -130,17 +130,47 @@ function serializeEvidenceRow(
   };
 }
 
+type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function bucketCountsByDate(
+  dates: Array<Date | string | null | undefined>,
+): Array<{ label: string; count: number }> {
+  const buckets = new Map<string, { label: string; count: number }>();
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+  for (const raw of dates) {
+    if (!raw) continue;
+    const d = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(d.getTime())) continue;
+    const isoDay = d.toISOString().slice(0, 10);
+    const existing = buckets.get(isoDay);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      buckets.set(isoDay, { label: formatter.format(d), count: 1 });
+    }
+  }
+  return Array.from(buckets.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-14)
+    .map(([, val]) => val);
+}
+
 async function wrapDb<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
     if (error instanceof DomainError) throw error;
-    console.error("Database query failed:", error);
+    console.error("Database query failed:", error instanceof Error ? error.message : "unknown_error");
     throw new Error("Database operation failed. Please try again later.", { cause: error });
   }
 }
 
 async function seedNewOrganization(
+  executor: DbExecutor,
   orgId: number,
   ownerName: string,
   ownerUid: string,
@@ -188,7 +218,7 @@ async function seedNewOrganization(
     },
   ];
 
-  await db
+  await executor
     .insert(organizationMembers)
     .values(
       starterMembers.map((m) => ({
@@ -250,7 +280,7 @@ async function seedNewOrganization(
     },
   ];
 
-  const insertedCases = await db
+  const insertedCases = await executor
     .insert(cases)
     .values(caseSeeds.map((seed) => ({ organizationId: orgId, ...seed })))
     .onConflictDoNothing()
@@ -262,7 +292,7 @@ async function seedNewOrganization(
   }
   if (caseByNumber.size === 0) return;
 
-  await db.insert(auditLogs).values(
+  await executor.insert(auditLogs).values(
     insertedCases.map((row) => ({
       organizationId: orgId,
       caseId: row.id,
@@ -350,7 +380,7 @@ async function seedNewOrganization(
   for (const ev of evidenceSeeds) {
     const linked = caseByNumber.get(ev.caseNumber);
     if (!linked) continue;
-    const [inserted] = await db
+    const [inserted] = await executor
       .insert(evidenceItems)
       .values({
         organizationId: orgId,
@@ -394,7 +424,7 @@ async function seedNewOrganization(
         timestamp: ev.verifiedAt,
       });
     }
-    await db.insert(custodyEntries).values(chainRows);
+    await executor.insert(custodyEntries).values(chainRows);
   }
 
   const eventSeeds: Array<{
@@ -489,14 +519,27 @@ async function seedNewOrganization(
     .filter((v): v is NonNullable<typeof v> => v !== null);
 
   if (eventValues.length > 0) {
-    await db.insert(timelineEvents).values(eventValues).onConflictDoNothing();
+    await executor.insert(timelineEvents).values(eventValues).onConflictDoNothing();
   }
 }
 
 export interface CyberTraceRepository {
+  checkReadiness(): Promise<void>;
+  recordAuditEvent(
+    orgId: number,
+    entry: {
+      caseId?: number | null;
+      caseNumber?: string | null;
+      action: string;
+      actor: string;
+      actorUid?: string | null;
+      changesJson?: Record<string, unknown>;
+    },
+  ): Promise<void>;
   syncAuthenticatedUser(input: {
     uid: string;
     email: string;
+    emailVerified?: boolean;
     displayName: string;
     photoUrl?: string | null;
   }): Promise<AuthenticatedPrincipal>;
@@ -638,12 +681,16 @@ export interface CyberTraceRepository {
   buildAssistantContext(orgId: number, caseId?: string): Promise<string>;
 }
 
-async function findActiveCaseRow(orgId: number, identifier: string) {
+async function findActiveCaseRow(
+  orgId: number,
+  identifier: string,
+  executor: DbExecutor = db,
+) {
   const trimmed = String(identifier ?? "").trim();
   if (!trimmed) return null;
   if (/^\d+$/.test(trimmed)) {
     const numericId = Number(trimmed);
-    const [row] = await db
+    const [row] = await executor
       .select()
       .from(cases)
       .where(and(eq(cases.organizationId, orgId), eq(cases.id, numericId), eq(cases.isDeleted, false)))
@@ -651,7 +698,7 @@ async function findActiveCaseRow(orgId: number, identifier: string) {
     return row ?? null;
   }
   const upper = trimmed.toUpperCase();
-  const [row] = await db
+  const [row] = await executor
     .select()
     .from(cases)
     .where(and(eq(cases.organizationId, orgId), eq(cases.caseNumber, upper), eq(cases.isDeleted, false)))
@@ -659,12 +706,22 @@ async function findActiveCaseRow(orgId: number, identifier: string) {
   return row ?? null;
 }
 
-async function hydrateEvidenceList(orgId: number, rows: Array<typeof evidenceItems.$inferSelect>) {
+async function hydrateEvidenceList(
+  orgId: number,
+  rows: Array<typeof evidenceItems.$inferSelect>,
+  executor: DbExecutor = db,
+) {
   if (rows.length === 0) return [];
-  const allCustody = await db
+  const evidenceIds = rows.map((row) => row.id);
+  const allCustody = await executor
     .select()
     .from(custodyEntries)
-    .where(eq(custodyEntries.organizationId, orgId))
+    .where(
+      and(
+        eq(custodyEntries.organizationId, orgId),
+        inArray(custodyEntries.evidenceItemId, evidenceIds),
+      ),
+    )
     .orderBy(asc(custodyEntries.timestamp), asc(custodyEntries.id));
 
   const byEvidenceId = new Map<number, Array<typeof custodyEntries.$inferSelect>>();
@@ -677,26 +734,30 @@ async function hydrateEvidenceList(orgId: number, rows: Array<typeof evidenceIte
   return rows.map((row) => serializeEvidenceRow(row, byEvidenceId.get(row.id) || []));
 }
 
-async function serializeCaseDetailRow(orgId: number, row: typeof cases.$inferSelect) {
+async function serializeCaseDetailRow(
+  orgId: number,
+  row: typeof cases.$inferSelect,
+  executor: DbExecutor = db,
+) {
   const [auditRows, evRows, eventRows] = await Promise.all([
-    db
+    executor
       .select()
       .from(auditLogs)
       .where(and(eq(auditLogs.organizationId, orgId), eq(auditLogs.caseId, row.id)))
       .orderBy(asc(auditLogs.createdAt), asc(auditLogs.id)),
-    db
+    executor
       .select()
       .from(evidenceItems)
       .where(and(eq(evidenceItems.organizationId, orgId), eq(evidenceItems.caseId, row.id)))
       .orderBy(desc(evidenceItems.collectedAt)),
-    db
+    executor
       .select()
       .from(timelineEvents)
       .where(and(eq(timelineEvents.organizationId, orgId), eq(timelineEvents.caseId, row.id)))
       .orderBy(desc(timelineEvents.occurredAt)),
   ]);
 
-  const evidence = await hydrateEvidenceList(orgId, evRows);
+  const evidence = await hydrateEvidenceList(orgId, evRows, executor);
   return {
     ...serializeCaseRow(row),
     auditHistory: auditRows.map(serializeAuditRow),
@@ -706,216 +767,269 @@ async function serializeCaseDetailRow(orgId: number, row: typeof cases.$inferSel
 }
 
 export const pgRepository: CyberTraceRepository = {
-  async syncAuthenticatedUser({ uid, email, displayName, photoUrl = null }) {
+  async checkReadiness() {
+    await db.execute(sql`SELECT 1`);
+  },
+
+  async recordAuditEvent(orgId, entry) {
+    return wrapDb(async () => {
+      await db.insert(auditLogs).values({
+        organizationId: orgId,
+        caseId: entry.caseId ?? null,
+        caseNumber: entry.caseNumber ?? null,
+        action: entry.action,
+        actor: entry.actor,
+        actorUid: entry.actorUid ?? null,
+        changesJson: entry.changesJson ?? {},
+      });
+    });
+  },
+
+  async syncAuthenticatedUser({ uid, email, emailVerified, displayName, photoUrl = null }) {
     return wrapDb(async () => {
       const normalizedEmail = email.trim().toLowerCase();
       const safeName = displayName.trim() || normalizedEmail.split("@")[0] || "Investigator";
 
-      // 1. Upsert user safely under concurrency (per cloudsql-setup skill)
-      await db
-        .insert(users)
-        .values({
-          uid,
-          email: normalizedEmail,
-          displayName: safeName,
-          photoUrl,
-        })
-        .onConflictDoUpdate({
-          target: users.uid,
-          set: {
+      return db.transaction(async (tx) => {
+        // 1. Upsert user safely under concurrency (per cloudsql-setup skill)
+        await tx
+          .insert(users)
+          .values({
+            uid,
             email: normalizedEmail,
             displayName: safeName,
             photoUrl,
-            updatedAt: new Date(),
-          },
-        });
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: {
+              email: normalizedEmail,
+              displayName: safeName,
+              photoUrl,
+              updatedAt: new Date(),
+            },
+          });
 
-      // 2. Check existing membership by uid
-      const existingByUid = await db
-        .select({
-          member: organizationMembers,
-          org: organizations,
-        })
-        .from(organizationMembers)
-        .innerJoin(organizations, eq(organizationMembers.organizationId, organizations.id))
-        .where(eq(organizationMembers.userUid, uid))
-        .orderBy(asc(organizationMembers.id))
-        .limit(1);
+        // 2. Check existing membership by uid
+        const existingByUid = await tx
+          .select({
+            member: organizationMembers,
+            org: organizations,
+          })
+          .from(organizationMembers)
+          .innerJoin(organizations, eq(organizationMembers.organizationId, organizations.id))
+          .where(eq(organizationMembers.userUid, uid))
+          .orderBy(asc(organizationMembers.id))
+          .limit(1);
 
-      if (existingByUid.length > 0) {
-        const { member, org } = existingByUid[0];
+        if (existingByUid.length > 0) {
+          const { member, org } = existingByUid[0];
+          if (member.status === "Suspended") {
+            throw new DomainError(
+              403,
+              "account_suspended",
+              "Your CyberTrace membership is suspended. Contact your organization administrator.",
+            );
+          }
+          return {
+            uid,
+            email: normalizedEmail,
+            displayName: member.name || safeName,
+            photoUrl,
+            organizationId: org.id,
+            organizationName: org.name,
+            organizationSlug: org.slug,
+            memberId: member.id,
+            memberCode: member.memberCode,
+            rbacRole: normalizeRbacRole(member.rbacRole, "Analyst"),
+            jobTitle: member.jobTitle,
+            team: member.team,
+          };
+        }
+
+        // 3. Check pending invite by email
+        const pendingInvite = await tx
+          .select({
+            member: organizationMembers,
+            org: organizations,
+          })
+          .from(organizationMembers)
+          .innerJoin(organizations, eq(organizationMembers.organizationId, organizations.id))
+          .where(
+            and(
+              ilike(organizationMembers.email, normalizedEmail),
+              isNull(organizationMembers.userUid),
+            ),
+          )
+          .orderBy(asc(organizationMembers.id))
+          .limit(1);
+
+        if (pendingInvite.length > 0) {
+          const { member, org } = pendingInvite[0];
+          if (member.status === "Suspended") {
+            throw new DomainError(
+              403,
+              "account_suspended",
+              "Your CyberTrace invitation is suspended. Contact your organization administrator.",
+            );
+          }
+          if (emailVerified === false) {
+            throw new DomainError(
+              403,
+              "email_verification_required",
+              "Verified email ownership is required before claiming an organization invitation.",
+            );
+          }
+          const [linked] = await tx
+            .update(organizationMembers)
+            .set({
+              userUid: uid,
+              name: member.name || safeName,
+              status: "Active",
+              updatedAt: new Date(),
+            })
+            .where(eq(organizationMembers.id, member.id))
+            .returning();
+
+          await tx.insert(auditLogs).values({
+            organizationId: org.id,
+            caseId: null,
+            caseNumber: null,
+            action: "MEMBER_ACTIVATED",
+            actor: linked.name,
+            actorUid: uid,
+            changesJson: { memberCode: linked.memberCode, email: normalizedEmail },
+          });
+
+          return {
+            uid,
+            email: normalizedEmail,
+            displayName: linked.name,
+            photoUrl,
+            organizationId: org.id,
+            organizationName: org.name,
+            organizationSlug: org.slug,
+            memberId: linked.id,
+            memberCode: linked.memberCode,
+            rbacRole: normalizeRbacRole(linked.rbacRole, "Analyst"),
+            jobTitle: linked.jobTitle,
+            team: linked.team,
+          };
+        }
+
+        // 4. First-time user: provision a dedicated isolated organization deterministically by UID
+        const orgSlug = `org-${sha256(uid).slice(0, 12)}`;
+        const orgName = `${safeName.split(" ")[0]}'s CyberTrace SOC`;
+
+        await tx
+          .insert(organizations)
+          .values({ name: orgName, slug: orgSlug })
+          .onConflictDoNothing();
+
+        const [org] = await tx
+          .select()
+          .from(organizations)
+          .where(eq(organizations.slug, orgSlug))
+          .limit(1);
+
+        await tx
+          .insert(organizationMembers)
+          .values({
+            organizationId: org.id,
+            userUid: uid,
+            memberCode: "TM-001",
+            email: normalizedEmail,
+            name: safeName,
+            rbacRole: "Admin",
+            jobTitle: "SOC Director & Lead Admin",
+            team: "Digital Forensics",
+            specialization: "Incident Command & Governance",
+            status: "Active",
+          })
+          .onConflictDoUpdate({
+            target: [organizationMembers.organizationId, organizationMembers.email],
+            set: {
+              userUid: uid,
+              name: safeName,
+              updatedAt: new Date(),
+            },
+          });
+
+        const [member] = await tx
+          .select()
+          .from(organizationMembers)
+          .where(
+            and(
+              eq(organizationMembers.organizationId, org.id),
+              eq(organizationMembers.userUid, uid),
+            ),
+          )
+          .limit(1);
+
+        // Seed starter cases/evidence/events once for this new tenant
+        const existingCaseCount = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(cases)
+          .where(eq(cases.organizationId, org.id));
+
+        if ((existingCaseCount[0]?.count ?? 0) === 0) {
+          await seedNewOrganization(tx, org.id, safeName, uid);
+        }
+
         return {
           uid,
           email: normalizedEmail,
-          displayName: member.name || safeName,
+          displayName: member.name,
           photoUrl,
           organizationId: org.id,
           organizationName: org.name,
           organizationSlug: org.slug,
           memberId: member.id,
           memberCode: member.memberCode,
-          rbacRole: normalizeRbacRole(member.rbacRole, "Analyst"),
+          rbacRole: normalizeRbacRole(member.rbacRole, "Admin"),
           jobTitle: member.jobTitle,
           team: member.team,
         };
-      }
-
-      // 3. Check pending invite by email
-      const pendingInvite = await db
-        .select({
-          member: organizationMembers,
-          org: organizations,
-        })
-        .from(organizationMembers)
-        .innerJoin(organizations, eq(organizationMembers.organizationId, organizations.id))
-        .where(
-          and(
-            ilike(organizationMembers.email, normalizedEmail),
-            isNull(organizationMembers.userUid),
-          ),
-        )
-        .orderBy(asc(organizationMembers.id))
-        .limit(1);
-
-      if (pendingInvite.length > 0) {
-        const { member, org } = pendingInvite[0];
-        const [linked] = await db
-          .update(organizationMembers)
-          .set({
-            userUid: uid,
-            name: member.name || safeName,
-            status: "Active",
-            updatedAt: new Date(),
-          })
-          .where(eq(organizationMembers.id, member.id))
-          .returning();
-
-        return {
-          uid,
-          email: normalizedEmail,
-          displayName: linked.name,
-          photoUrl,
-          organizationId: org.id,
-          organizationName: org.name,
-          organizationSlug: org.slug,
-          memberId: linked.id,
-          memberCode: linked.memberCode,
-          rbacRole: normalizeRbacRole(linked.rbacRole, "Analyst"),
-          jobTitle: linked.jobTitle,
-          team: linked.team,
-        };
-      }
-
-      // 4. First-time user: provision a dedicated isolated organization deterministically by UID
-      const orgSlug = `org-${sha256(uid).slice(0, 12)}`;
-      const orgName = `${safeName.split(" ")[0]}'s CyberTrace SOC`;
-
-      await db
-        .insert(organizations)
-        .values({ name: orgName, slug: orgSlug })
-        .onConflictDoNothing();
-
-      const [org] = await db
-        .select()
-        .from(organizations)
-        .where(eq(organizations.slug, orgSlug))
-        .limit(1);
-
-      await db
-        .insert(organizationMembers)
-        .values({
-          organizationId: org.id,
-          userUid: uid,
-          memberCode: "TM-001",
-          email: normalizedEmail,
-          name: safeName,
-          rbacRole: "Admin",
-          jobTitle: "SOC Director & Lead Admin",
-          team: "Digital Forensics",
-          specialization: "Incident Command & Governance",
-          status: "Active",
-        })
-        .onConflictDoUpdate({
-          target: [organizationMembers.organizationId, organizationMembers.email],
-          set: {
-            userUid: uid,
-            name: safeName,
-            updatedAt: new Date(),
-          },
-        });
-
-      const [member] = await db
-        .select()
-        .from(organizationMembers)
-        .where(
-          and(
-            eq(organizationMembers.organizationId, org.id),
-            eq(organizationMembers.userUid, uid),
-          ),
-        )
-        .limit(1);
-
-      // Seed starter cases/evidence/events once for this new tenant
-      const existingCaseCount = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(cases)
-        .where(eq(cases.organizationId, org.id));
-
-      if ((existingCaseCount[0]?.count ?? 0) === 0) {
-        await seedNewOrganization(org.id, safeName, uid);
-      }
-
-      return {
-        uid,
-        email: normalizedEmail,
-        displayName: member.name,
-        photoUrl,
-        organizationId: org.id,
-        organizationName: org.name,
-        organizationSlug: org.slug,
-        memberId: member.id,
-        memberCode: member.memberCode,
-        rbacRole: normalizeRbacRole(member.rbacRole, "Admin"),
-        jobTitle: member.jobTitle,
-        team: member.team,
-      };
+      });
     });
   },
 
   async updateOrganization(orgId, name, actor) {
     return wrapDb(async () => {
-      const [existing] = await db
-        .select()
-        .from(organizations)
-        .where(eq(organizations.id, orgId))
-        .limit(1);
-      if (!existing) {
-        throw new DomainError(404, "not_found", "Organization not found.");
-      }
-      const [updated] = await db
-        .update(organizations)
-        .set({ name })
-        .where(eq(organizations.id, orgId))
-        .returning();
+      return db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(organizations)
+          .where(eq(organizations.id, orgId))
+          .limit(1);
+        if (!existing) {
+          throw new DomainError(404, "not_found", "Organization not found.");
+        }
+        const [updated] = await tx
+          .update(organizations)
+          .set({ name })
+          .where(eq(organizations.id, orgId))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: null,
-        caseNumber: null,
-        action: "ORGANIZATION_UPDATED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: { name: { old: existing.name, new: name } },
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: null,
+          caseNumber: null,
+          action: "ORGANIZATION_UPDATED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: { name: { old: existing.name, new: name } },
+        });
+
+        return { id: updated.id, name: updated.name, slug: updated.slug };
       });
-
-      return { id: updated.id, name: updated.name, slug: updated.slug };
     });
   },
 
   async buildDashboardOverview(auth) {
     return wrapDb(async () => {
       const orgId = auth.organizationId;
-      const [activeCaseRows, evRows, eventRows] = await Promise.all([
+      const [activeCaseRows, rawEvRows, rawEventRows] = await Promise.all([
         db
           .select()
           .from(cases)
@@ -932,6 +1046,10 @@ export const pgRepository: CyberTraceRepository = {
           .where(eq(timelineEvents.organizationId, orgId))
           .orderBy(desc(timelineEvents.occurredAt)),
       ]);
+
+      const activeCaseIds = new Set(activeCaseRows.map((c) => c.id));
+      const evRows = rawEvRows.filter((item) => activeCaseIds.has(item.caseId));
+      const eventRows = rawEventRows.filter((item) => activeCaseIds.has(item.caseId));
 
       const openOrActiveCount = activeCaseRows.filter(
         (item) =>
@@ -1007,28 +1125,14 @@ export const pgRepository: CyberTraceRepository = {
         },
         activityEvents: eventRows.map(serializeEventRow),
         analytics: {
-          eventVolume: [
-            { label: "Nov 13", count: 14 },
-            { label: "Nov 14", count: 22 },
-            { label: "Nov 15", count: 19 },
-            { label: "Nov 16", count: 31 },
-            { label: "Nov 17", count: 28 },
-            { label: "Nov 18", count: 44 },
-            { label: "Nov 19", count: 36 + eventRows.length },
-          ],
+          eventVolume: bucketCountsByDate(eventRows.map((item) => item.occurredAt)),
           authenticationDistribution: [
             { label: "Authentication", count: authEvents },
             { label: "File access", count: fileEvents },
             { label: "Application activity", count: appEvents },
             { label: "Evidence collection", count: collectionEvents },
           ],
-          evidenceCollectionTrend: [
-            { label: "Nov 14", count: 1 },
-            { label: "Nov 15", count: 1 },
-            { label: "Nov 17", count: 1 },
-            { label: "Nov 18", count: 2 },
-            { label: "Nov 19", count: evRows.length },
-          ],
+          evidenceCollectionTrend: bucketCountsByDate(evRows.map((item) => item.collectedAt)),
         },
         updatedAt: new Date().toISOString(),
       };
@@ -1085,44 +1189,46 @@ export const pgRepository: CyberTraceRepository = {
 
   async createCase(orgId, data, actor) {
     return wrapDb(async () => {
-      const now = new Date();
-      const hexSuffix = crypto.randomBytes(4).toString("hex").toUpperCase();
-      const caseNumber = `CT-${now.getUTCFullYear()}-${hexSuffix}`;
+      return db.transaction(async (tx) => {
+        const now = new Date();
+        const hexSuffix = crypto.randomBytes(4).toString("hex").toUpperCase();
+        const caseNumber = `CT-${now.getUTCFullYear()}-${hexSuffix}`;
 
-      const [created] = await db
-        .insert(cases)
-        .values({
+        const [created] = await tx
+          .insert(cases)
+          .values({
+            organizationId: orgId,
+            caseNumber,
+            title: data.title,
+            description: data.description,
+            status: data.status,
+            severity: data.severity,
+            assignedTo: data.assignedTo,
+            reporterName: data.reporterName || actor.displayName,
+            isDeleted: false,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+
+        await tx.insert(auditLogs).values({
           organizationId: orgId,
-          caseNumber,
-          title: data.title,
-          description: data.description,
-          status: data.status,
-          severity: data.severity,
-          assignedTo: data.assignedTo,
-          reporterName: data.reporterName || actor.displayName,
-          isDeleted: false,
+          caseId: created.id,
+          caseNumber: created.caseNumber,
+          action: "CASE_CREATED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: {
+            caseNumber: { old: null, new: created.caseNumber },
+            title: { old: null, new: created.title },
+            status: { old: null, new: created.status },
+            severity: { old: null, new: created.severity },
+          },
           createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
+        });
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: created.id,
-        caseNumber: created.caseNumber,
-        action: "CASE_CREATED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: {
-          caseNumber: { old: null, new: created.caseNumber },
-          title: { old: null, new: created.title },
-          status: { old: null, new: created.status },
-          severity: { old: null, new: created.severity },
-        },
-        createdAt: now,
+        return serializeCaseRow(created);
       });
-
-      return serializeCaseRow(created);
     });
   },
 
@@ -1136,81 +1242,94 @@ export const pgRepository: CyberTraceRepository = {
 
   async updateCase(orgId, identifier, updates, actor) {
     return wrapDb(async () => {
-      const existing = await findActiveCaseRow(orgId, identifier);
-      if (!existing) return null;
+      return db.transaction(async (tx) => {
+        const existing = await findActiveCaseRow(orgId, identifier, tx);
+        if (!existing) return null;
 
-      const changes: Record<string, { old: unknown; new: unknown }> = {};
-      const patchValues: Partial<typeof cases.$inferInsert> = {};
+        const changes: Record<string, { old: unknown; new: unknown }> = {};
+        const patchValues: Partial<typeof cases.$inferInsert> = {};
 
-      for (const [field, newValue] of Object.entries(updates)) {
-        const oldValue = (existing as Record<string, unknown>)[field];
-        if (oldValue !== newValue) {
-          changes[field] = { old: oldValue, new: newValue };
-          (patchValues as Record<string, unknown>)[field] = newValue;
+        for (const [field, newValue] of Object.entries(updates)) {
+          const oldValue = (existing as Record<string, unknown>)[field];
+          if (oldValue !== newValue) {
+            changes[field] = { old: oldValue, new: newValue };
+            (patchValues as Record<string, unknown>)[field] = newValue;
+          }
         }
-      }
 
-      if (Object.keys(changes).length === 0) {
-        return serializeCaseDetailRow(orgId, existing);
-      }
+        if (Object.keys(changes).length === 0) {
+          return serializeCaseDetailRow(orgId, existing, tx);
+        }
 
-      const now = new Date();
-      patchValues.updatedAt = now;
+        const now = new Date();
+        patchValues.updatedAt = now;
 
-      const [updated] = await db
-        .update(cases)
-        .set(patchValues)
-        .where(and(eq(cases.organizationId, orgId), eq(cases.id, existing.id)))
-        .returning();
+        const [updated] = await tx
+          .update(cases)
+          .set(patchValues)
+          .where(and(eq(cases.organizationId, orgId), eq(cases.id, existing.id)))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: updated.id,
-        caseNumber: updated.caseNumber,
-        action: "status" in changes ? "CASE_STATUS_CHANGED" : "CASE_UPDATED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: changes,
-        createdAt: now,
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: updated.id,
+          caseNumber: updated.caseNumber,
+          action: "status" in changes ? "CASE_STATUS_CHANGED" : "CASE_UPDATED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: changes,
+          createdAt: now,
+        });
+
+        return serializeCaseDetailRow(orgId, updated, tx);
       });
-
-      return serializeCaseDetailRow(orgId, updated);
     });
   },
 
   async deleteCase(orgId, identifier, actor) {
     return wrapDb(async () => {
-      const existing = await findActiveCaseRow(orgId, identifier);
-      if (!existing) return false;
+      return db.transaction(async (tx) => {
+        const existing = await findActiveCaseRow(orgId, identifier, tx);
+        if (!existing) return false;
 
-      const now = new Date();
-      await db
-        .update(cases)
-        .set({ isDeleted: true, updatedAt: now })
-        .where(and(eq(cases.organizationId, orgId), eq(cases.id, existing.id)));
+        const now = new Date();
+        await tx
+          .update(cases)
+          .set({ isDeleted: true, updatedAt: now })
+          .where(and(eq(cases.organizationId, orgId), eq(cases.id, existing.id)));
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: existing.id,
-        caseNumber: existing.caseNumber,
-        action: "CASE_DELETED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: { isDeleted: { old: false, new: true } },
-        createdAt: now,
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: existing.id,
+          caseNumber: existing.caseNumber,
+          action: "CASE_DELETED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: { isDeleted: { old: false, new: true } },
+          createdAt: now,
+        });
+
+        return true;
       });
-
-      return true;
     });
   },
 
   async listEvidence(orgId, { caseNumber = "", q = "" }) {
     return wrapDb(async () => {
-      const rows = await db
-        .select()
+      const joinedRows = await db
+        .select({ item: evidenceItems })
         .from(evidenceItems)
+        .innerJoin(
+          cases,
+          and(
+            eq(evidenceItems.caseId, cases.id),
+            eq(cases.organizationId, orgId),
+            eq(cases.isDeleted, false),
+          ),
+        )
         .where(eq(evidenceItems.organizationId, orgId))
         .orderBy(desc(evidenceItems.collectedAt));
+      const rows = joinedRows.map((entry) => entry.item);
 
       const cn = caseNumber.trim().toUpperCase();
       const term = q.trim().toLowerCase();
@@ -1235,188 +1354,207 @@ export const pgRepository: CyberTraceRepository = {
 
   async createEvidence(orgId, data, actor) {
     return wrapDb(async () => {
-      const linkedCase = await findActiveCaseRow(orgId, data.caseNumber);
-      if (!linkedCase) {
-        throw new DomainError(422, "validation_error", "A valid active case number is required.");
-      }
+      return db.transaction(async (tx) => {
+        const linkedCase = await findActiveCaseRow(orgId, data.caseNumber, tx);
+        if (!linkedCase) {
+          throw new DomainError(422, "validation_error", "A valid active case number is required.");
+        }
 
-      const now = new Date();
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(evidenceItems)
-        .where(eq(evidenceItems.organizationId, orgId));
+        const now = new Date();
+        const [{ count }] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(evidenceItems)
+          .where(eq(evidenceItems.organizationId, orgId));
 
-      const evidenceCode = `EV-${now.getUTCFullYear()}-${String((count || 0) + 1).padStart(3, "0")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-      const comparisonPerformed = Boolean(data.observedSha256);
-      const sha256Matches = comparisonPerformed ? data.expectedSha256 === data.observedSha256 : null;
+        const evidenceCode = `EV-${now.getUTCFullYear()}-${String((count || 0) + 1).padStart(3, "0")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+        const comparisonPerformed = Boolean(data.observedSha256);
+        const sha256Matches = comparisonPerformed ? data.expectedSha256 === data.observedSha256 : null;
 
-      const [inserted] = await db
-        .insert(evidenceItems)
-        .values({
+        const [inserted] = await tx
+          .insert(evidenceItems)
+          .values({
+            organizationId: orgId,
+            evidenceCode,
+            caseId: linkedCase.id,
+            caseNumber: linkedCase.caseNumber,
+            name: data.name,
+            artifactType: data.artifactType,
+            sourceHost: data.sourceHost,
+            sizeBytes: data.sizeBytes,
+            expectedSha256: data.expectedSha256,
+            observedSha256: data.observedSha256,
+            comparisonPerformed,
+            algorithm: "SHA-256",
+            sha256Matches,
+            collectedBy: actor.displayName,
+            collectedAt: now,
+            verifiedAt: comparisonPerformed ? now : null,
+          })
+          .returning();
+
+        const chainValues = [
+          {
+            organizationId: orgId,
+            evidenceItemId: inserted.id,
+            action: "Collected",
+            custodian: actor.displayName,
+            notes: data.notes || "Registered in Evidence Repository.",
+            timestamp: now,
+          },
+        ];
+        if (comparisonPerformed) {
+          chainValues.push({
+            organizationId: orgId,
+            evidenceItemId: inserted.id,
+            action: "Verified",
+            custodian: actor.displayName,
+            notes: `Initial SHA-256 comparison ${sha256Matches ? "matched" : "detected mismatch"}.`,
+            timestamp: now,
+          });
+        }
+
+        const insertedChain = await tx.insert(custodyEntries).values(chainValues).returning();
+
+        await tx.insert(auditLogs).values({
           organizationId: orgId,
-          evidenceCode,
           caseId: linkedCase.id,
           caseNumber: linkedCase.caseNumber,
-          name: data.name,
-          artifactType: data.artifactType,
-          sourceHost: data.sourceHost,
-          sizeBytes: data.sizeBytes,
-          expectedSha256: data.expectedSha256,
-          observedSha256: data.observedSha256,
-          comparisonPerformed,
-          algorithm: "SHA-256",
-          sha256Matches,
-          collectedBy: actor.displayName,
-          collectedAt: now,
-          verifiedAt: comparisonPerformed ? now : null,
-        })
-        .returning();
-
-      const chainValues = [
-        {
-          organizationId: orgId,
-          evidenceItemId: inserted.id,
-          action: "Collected",
-          custodian: actor.displayName,
-          notes: data.notes || "Registered in Evidence Repository.",
-          timestamp: now,
-        },
-      ];
-      if (comparisonPerformed) {
-        chainValues.push({
-          organizationId: orgId,
-          evidenceItemId: inserted.id,
-          action: "Verified",
-          custodian: actor.displayName,
-          notes: `Initial SHA-256 comparison ${sha256Matches ? "matched" : "detected mismatch"}.`,
-          timestamp: now,
+          action: "EVIDENCE_ADDED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: {
+            evidenceId: inserted.evidenceCode,
+            name: inserted.name,
+            expectedSha256: inserted.expectedSha256,
+          },
+          createdAt: now,
         });
-      }
 
-      const insertedChain = await db.insert(custodyEntries).values(chainValues).returning();
-
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: linkedCase.id,
-        caseNumber: linkedCase.caseNumber,
-        action: "EVIDENCE_ADDED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: {
-          evidenceId: inserted.evidenceCode,
-          name: inserted.name,
-          expectedSha256: inserted.expectedSha256,
-        },
-        createdAt: now,
+        return serializeEvidenceRow(inserted, insertedChain);
       });
-
-      return serializeEvidenceRow(inserted, insertedChain);
     });
   },
 
   async verifyEvidence(orgId, evidenceCode, observedSha256, actor) {
     return wrapDb(async () => {
-      const [item] = await db
-        .select()
-        .from(evidenceItems)
-        .where(
-          and(
-            eq(evidenceItems.organizationId, orgId),
-            eq(evidenceItems.evidenceCode, evidenceCode),
-          ),
-        )
-        .limit(1);
-      if (!item) return null;
+      return db.transaction(async (tx) => {
+        const [item] = await tx
+          .select()
+          .from(evidenceItems)
+          .where(
+            and(
+              eq(evidenceItems.organizationId, orgId),
+              eq(evidenceItems.evidenceCode, evidenceCode),
+            ),
+          )
+          .limit(1);
+        if (!item) return null;
 
-      const now = new Date();
-      const sha256Matches = item.expectedSha256 === observedSha256;
+        const now = new Date();
+        const sha256Matches = item.expectedSha256 === observedSha256;
 
-      const [updated] = await db
-        .update(evidenceItems)
-        .set({
-          observedSha256,
-          comparisonPerformed: true,
-          algorithm: "SHA-256",
-          sha256Matches,
-          verifiedAt: now,
-        })
-        .where(and(eq(evidenceItems.organizationId, orgId), eq(evidenceItems.id, item.id)))
-        .returning();
+        const [updated] = await tx
+          .update(evidenceItems)
+          .set({
+            observedSha256,
+            comparisonPerformed: true,
+            algorithm: "SHA-256",
+            sha256Matches,
+            verifiedAt: now,
+          })
+          .where(and(eq(evidenceItems.organizationId, orgId), eq(evidenceItems.id, item.id)))
+          .returning();
 
-      await db.insert(custodyEntries).values({
-        organizationId: orgId,
-        evidenceItemId: item.id,
-        action: "Verified",
-        custodian: actor.displayName,
-        notes: sha256Matches
-          ? "SHA-256 comparison confirmed exact integrity match."
-          : "SHA-256 mismatch detected during verification.",
-        timestamp: now,
+        await tx.insert(custodyEntries).values({
+          organizationId: orgId,
+          evidenceItemId: item.id,
+          action: "Verified",
+          custodian: actor.displayName,
+          notes: sha256Matches
+            ? "SHA-256 comparison confirmed exact digest match against registered expected hash."
+            : "SHA-256 mismatch detected during verification against registered expected hash.",
+          timestamp: now,
+        });
+
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: item.caseId,
+          caseNumber: item.caseNumber,
+          action: "EVIDENCE_VERIFIED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: {
+            evidenceId: item.evidenceCode,
+            sha256Matches,
+            outcome: sha256Matches ? "matched" : "mismatch",
+          },
+          createdAt: now,
+        });
+
+        const [hydrated] = await hydrateEvidenceList(orgId, [updated], tx);
+        return hydrated;
       });
-
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: item.caseId,
-        caseNumber: item.caseNumber,
-        action: "EVIDENCE_VERIFIED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: { evidenceId: item.evidenceCode, sha256Matches },
-        createdAt: now,
-      });
-
-      const [hydrated] = await hydrateEvidenceList(orgId, [updated]);
-      return hydrated;
     });
   },
 
   async addCustodyEntry(orgId, evidenceCode, { action, custodian, notes }, actor) {
     return wrapDb(async () => {
-      const [item] = await db
-        .select()
-        .from(evidenceItems)
-        .where(
-          and(
-            eq(evidenceItems.organizationId, orgId),
-            eq(evidenceItems.evidenceCode, evidenceCode),
-          ),
-        )
-        .limit(1);
-      if (!item) return null;
+      return db.transaction(async (tx) => {
+        const [item] = await tx
+          .select()
+          .from(evidenceItems)
+          .where(
+            and(
+              eq(evidenceItems.organizationId, orgId),
+              eq(evidenceItems.evidenceCode, evidenceCode),
+            ),
+          )
+          .limit(1);
+        if (!item) return null;
 
-      const now = new Date();
-      await db.insert(custodyEntries).values({
-        organizationId: orgId,
-        evidenceItemId: item.id,
-        action,
-        custodian,
-        notes: notes || `Transferred to ${custodian}.`,
-        timestamp: now,
+        const now = new Date();
+        await tx.insert(custodyEntries).values({
+          organizationId: orgId,
+          evidenceItemId: item.id,
+          action,
+          custodian,
+          notes: notes || `Transferred to ${custodian}.`,
+          timestamp: now,
+        });
+
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: item.caseId,
+          caseNumber: item.caseNumber,
+          action: "CUSTODY_TRANSFERRED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: { evidenceId: item.evidenceCode, action, custodian },
+          createdAt: now,
+        });
+
+        const [hydrated] = await hydrateEvidenceList(orgId, [item], tx);
+        return hydrated;
       });
-
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: item.caseId,
-        caseNumber: item.caseNumber,
-        action: "CUSTODY_TRANSFERRED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: { evidenceId: item.evidenceCode, action, custodian },
-        createdAt: now,
-      });
-
-      const [hydrated] = await hydrateEvidenceList(orgId, [item]);
-      return hydrated;
     });
   },
 
   async listEvents(orgId, { caseNumber = "", recordType = "", q = "" }) {
     return wrapDb(async () => {
-      const rows = await db
-        .select()
+      const joinedRows = await db
+        .select({ item: timelineEvents })
         .from(timelineEvents)
+        .innerJoin(
+          cases,
+          and(
+            eq(timelineEvents.caseId, cases.id),
+            eq(cases.organizationId, orgId),
+            eq(cases.isDeleted, false),
+          ),
+        )
         .where(eq(timelineEvents.organizationId, orgId))
         .orderBy(desc(timelineEvents.occurredAt));
+      const rows = joinedRows.map((entry) => entry.item);
 
       const cn = caseNumber.trim().toUpperCase();
       const rt = recordType.trim();
@@ -1445,113 +1583,126 @@ export const pgRepository: CyberTraceRepository = {
 
   async createEvent(orgId, data, actor) {
     return wrapDb(async () => {
-      const linkedCase = await findActiveCaseRow(orgId, data.caseNumber);
-      if (!linkedCase) {
-        throw new DomainError(422, "validation_error", "A valid active case number is required.");
-      }
+      return db.transaction(async (tx) => {
+        const linkedCase = await findActiveCaseRow(orgId, data.caseNumber, tx);
+        if (!linkedCase) {
+          throw new DomainError(422, "validation_error", "A valid active case number is required.");
+        }
 
-      const now = new Date();
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(timelineEvents)
-        .where(eq(timelineEvents.organizationId, orgId));
+        const now = new Date();
+        const [{ count }] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(timelineEvents)
+          .where(eq(timelineEvents.organizationId, orgId));
 
-      const eventCode = `EVT-${String((count || 0) + 1).padStart(4, "0")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+        const eventCode = `EVT-${String((count || 0) + 1).padStart(4, "0")}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
 
-      const [created] = await db
-        .insert(timelineEvents)
-        .values({
+        const [created] = await tx
+          .insert(timelineEvents)
+          .values({
+            organizationId: orgId,
+            eventCode,
+            caseId: linkedCase.id,
+            caseNumber: linkedCase.caseNumber,
+            occurredAt: now,
+            eventType: data.eventType,
+            recordType: data.recordType,
+            description: data.description,
+            sourceEvidence: data.sourceEvidence,
+            analysisStatus: data.analysisStatus,
+            indicators: data.indicators,
+          })
+          .returning();
+
+        await tx.insert(auditLogs).values({
           organizationId: orgId,
-          eventCode,
           caseId: linkedCase.id,
           caseNumber: linkedCase.caseNumber,
-          occurredAt: now,
-          eventType: data.eventType,
-          recordType: data.recordType,
-          description: data.description,
-          sourceEvidence: data.sourceEvidence,
-          analysisStatus: data.analysisStatus,
-          indicators: data.indicators,
-        })
-        .returning();
+          action: "EVENT_LOGGED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: {
+            eventId: created.eventCode,
+            eventType: created.eventType,
+            recordType: created.recordType,
+          },
+          createdAt: now,
+        });
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: linkedCase.id,
-        caseNumber: linkedCase.caseNumber,
-        action: "EVENT_LOGGED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: {
-          eventId: created.eventCode,
-          eventType: created.eventType,
-          recordType: created.recordType,
-        },
-        createdAt: now,
+        return serializeEventRow(created);
       });
-
-      return serializeEventRow(created);
     });
   },
 
   async updateEvent(orgId, eventCode, data, actor) {
     return wrapDb(async () => {
-      const [existing] = await db
-        .select()
-        .from(timelineEvents)
-        .where(
-          and(
-            eq(timelineEvents.organizationId, orgId),
-            eq(timelineEvents.eventCode, eventCode),
-          ),
-        )
-        .limit(1);
-      if (!existing) return null;
+      return db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(timelineEvents)
+          .where(
+            and(
+              eq(timelineEvents.organizationId, orgId),
+              eq(timelineEvents.eventCode, eventCode),
+            ),
+          )
+          .limit(1);
+        if (!existing) return null;
 
-      const patch: Partial<typeof timelineEvents.$inferInsert> = {};
-      const changes: Record<string, { old: unknown; new: unknown }> = {};
+        const patch: Partial<typeof timelineEvents.$inferInsert> = {};
+        const changes: Record<string, { old: unknown; new: unknown }> = {};
 
-      if (data.analysisStatus && data.analysisStatus !== existing.analysisStatus) {
-        patch.analysisStatus = data.analysisStatus;
-        changes.analysisStatus = { old: existing.analysisStatus, new: data.analysisStatus };
-      }
-      if (data.recordType && data.recordType !== existing.recordType) {
-        patch.recordType = data.recordType;
-        changes.recordType = { old: existing.recordType, new: data.recordType };
-      }
+        if (data.analysisStatus && data.analysisStatus !== existing.analysisStatus) {
+          patch.analysisStatus = data.analysisStatus;
+          changes.analysisStatus = { old: existing.analysisStatus, new: data.analysisStatus };
+        }
+        if (data.recordType && data.recordType !== existing.recordType) {
+          patch.recordType = data.recordType;
+          changes.recordType = { old: existing.recordType, new: data.recordType };
+        }
 
-      if (Object.keys(patch).length === 0) {
-        return serializeEventRow(existing);
-      }
+        if (Object.keys(patch).length === 0) {
+          return serializeEventRow(existing);
+        }
 
-      const [updated] = await db
-        .update(timelineEvents)
-        .set(patch)
-        .where(and(eq(timelineEvents.organizationId, orgId), eq(timelineEvents.id, existing.id)))
-        .returning();
+        const [updated] = await tx
+          .update(timelineEvents)
+          .set(patch)
+          .where(and(eq(timelineEvents.organizationId, orgId), eq(timelineEvents.id, existing.id)))
+          .returning();
 
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: existing.caseId,
-        caseNumber: existing.caseNumber,
-        action: "EVENT_UPDATED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: { eventId: existing.eventCode, ...changes },
+        await tx.insert(auditLogs).values({
+          organizationId: orgId,
+          caseId: existing.caseId,
+          caseNumber: existing.caseNumber,
+          action: "EVENT_UPDATED",
+          actor: actor.displayName,
+          actorUid: actor.uid,
+          changesJson: { eventId: existing.eventCode, ...changes },
+        });
+
+        return serializeEventRow(updated);
       });
-
-      return serializeEventRow(updated);
     });
   },
 
   async listIocs(orgId, filters = {}) {
     return wrapDb(async () => {
       const cn = filters.caseNumber?.trim().toUpperCase() || "";
-      const rows = await db
-        .select()
+      const joinedRows = await db
+        .select({ item: timelineEvents })
         .from(timelineEvents)
+        .innerJoin(
+          cases,
+          and(
+            eq(timelineEvents.caseId, cases.id),
+            eq(cases.organizationId, orgId),
+            eq(cases.isDeleted, false),
+          ),
+        )
         .where(eq(timelineEvents.organizationId, orgId))
         .orderBy(desc(timelineEvents.occurredAt));
+      const rows = joinedRows.map((entry) => entry.item);
 
       const map = new Map<
         string,
@@ -1635,165 +1786,178 @@ export const pgRepository: CyberTraceRepository = {
 
   async addTeamMember(orgId, data, actor) {
     return wrapDb(async () => {
-      const normalizedEmail = data.email.trim().toLowerCase();
-      const [existing] = await db
-        .select()
-        .from(organizationMembers)
-        .where(
-          and(
-            eq(organizationMembers.organizationId, orgId),
-            ilike(organizationMembers.email, normalizedEmail),
-          ),
-        )
-        .limit(1);
-
-      if (existing) {
-        throw new DomainError(409, "conflict", "A team member with this email already exists in your organization.");
-      }
-
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(organizationMembers)
-        .where(eq(organizationMembers.organizationId, orgId));
-
-      const memberCode = `TM-${String((count || 0) + 1).padStart(3, "0")}`;
-      const rbacRole = normalizeRbacRole(data.rbacRole, "Analyst");
-
-      const [inserted] = await db
-        .insert(organizationMembers)
-        .values({
-          organizationId: orgId,
-          userUid: null,
-          memberCode,
-          email: normalizedEmail,
-          name: data.name,
-          rbacRole,
-          jobTitle: data.role,
-          team: data.team,
-          specialization: data.specialization,
-          status: data.status,
-        })
-        .returning();
-
-      await db.insert(auditLogs).values({
-        organizationId: orgId,
-        caseId: null,
-        caseNumber: null,
-        action: "MEMBER_INVITED",
-        actor: actor.displayName,
-        actorUid: actor.uid,
-        changesJson: {
-          memberCode: inserted.memberCode,
-          email: inserted.email,
-          rbacRole: inserted.rbacRole,
-        },
-      });
-
-      return {
-        id: inserted.memberCode,
-        name: inserted.name,
-        role: inserted.jobTitle,
-        rbacRole: inserted.rbacRole,
-        team: inserted.team,
-        specialization: inserted.specialization,
-        status: inserted.status,
-        email: inserted.email,
-        linkedAccount: false,
-        activeCaseCount: 0,
-      };
-    });
-  },
-
-  async updateTeamMember(orgId, memberCode, updates, actor) {
-    return wrapDb(async () => {
-      const [existing] = await db
-        .select()
-        .from(organizationMembers)
-        .where(
-          and(
-            eq(organizationMembers.organizationId, orgId),
-            eq(organizationMembers.memberCode, memberCode),
-          ),
-        )
-        .limit(1);
-      if (!existing) return null;
-
-      // Prevent an Admin from demoting the last remaining Admin in the org
-      if (updates.rbacRole && existing.rbacRole === "Admin" && updates.rbacRole !== "Admin") {
-        const admins = await db
+      return db.transaction(async (tx) => {
+        const normalizedEmail = data.email.trim().toLowerCase();
+        const [existing] = await tx
           .select()
           .from(organizationMembers)
           .where(
             and(
               eq(organizationMembers.organizationId, orgId),
-              eq(organizationMembers.rbacRole, "Admin"),
+              ilike(organizationMembers.email, normalizedEmail),
             ),
-          );
-        if (admins.length <= 1) {
-          throw new DomainError(
-            400,
-            "last_admin",
-            "Cannot demote the last remaining Admin in this organization.",
-          );
+          )
+          .limit(1);
+
+        if (existing) {
+          throw new DomainError(409, "conflict", "A team member with this email already exists in your organization.");
         }
-      }
 
-      const patch: Partial<typeof organizationMembers.$inferInsert> = {
-        updatedAt: new Date(),
-      };
-      const changes: Record<string, { old: unknown; new: unknown }> = {};
+        const existingCodes = await tx
+          .select({ memberCode: organizationMembers.memberCode })
+          .from(organizationMembers)
+          .where(eq(organizationMembers.organizationId, orgId));
 
-      if (updates.rbacRole && updates.rbacRole !== existing.rbacRole) {
-        patch.rbacRole = updates.rbacRole;
-        changes.rbacRole = { old: existing.rbacRole, new: updates.rbacRole };
-      }
-      if (updates.status && updates.status !== existing.status) {
-        patch.status = updates.status;
-        changes.status = { old: existing.status, new: updates.status };
-      }
-      if (updates.jobTitle && updates.jobTitle !== existing.jobTitle) {
-        patch.jobTitle = updates.jobTitle;
-        changes.jobTitle = { old: existing.jobTitle, new: updates.jobTitle };
-      }
-      if (updates.team && updates.team !== existing.team) {
-        patch.team = updates.team;
-        changes.team = { old: existing.team, new: updates.team };
-      }
+        let maxSeq = 0;
+        for (const row of existingCodes) {
+          const match = /^TM-(\d+)$/i.exec(row.memberCode.trim());
+          if (match) {
+            const num = Number(match[1]);
+            if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+          }
+        }
 
-      const [updated] = await db
-        .update(organizationMembers)
-        .set(patch)
-        .where(
-          and(
-            eq(organizationMembers.organizationId, orgId),
-            eq(organizationMembers.id, existing.id),
-          ),
-        )
-        .returning();
+        const memberCode = `TM-${String(maxSeq + 1).padStart(3, "0")}`;
+        const rbacRole = normalizeRbacRole(data.rbacRole, "Analyst");
 
-      if (Object.keys(changes).length > 0) {
-        await db.insert(auditLogs).values({
+        const [inserted] = await tx
+          .insert(organizationMembers)
+          .values({
+            organizationId: orgId,
+            userUid: null,
+            memberCode,
+            email: normalizedEmail,
+            name: data.name,
+            rbacRole,
+            jobTitle: data.role,
+            team: data.team,
+            specialization: data.specialization,
+            status: data.status,
+          })
+          .returning();
+
+        await tx.insert(auditLogs).values({
           organizationId: orgId,
           caseId: null,
           caseNumber: null,
-          action: "MEMBER_ROLE_UPDATED",
+          action: "MEMBER_INVITED",
           actor: actor.displayName,
           actorUid: actor.uid,
-          changesJson: { memberCode: updated.memberCode, email: updated.email, ...changes },
+          changesJson: {
+            memberCode: inserted.memberCode,
+            email: inserted.email,
+            rbacRole: inserted.rbacRole,
+          },
         });
-      }
 
-      return {
-        id: updated.memberCode,
-        name: updated.name,
-        role: updated.jobTitle,
-        rbacRole: updated.rbacRole,
-        team: updated.team,
-        specialization: updated.specialization,
-        status: updated.status,
-        email: updated.email,
-        linkedAccount: Boolean(updated.userUid),
-      };
+        return {
+          id: inserted.memberCode,
+          name: inserted.name,
+          role: inserted.jobTitle,
+          rbacRole: inserted.rbacRole,
+          team: inserted.team,
+          specialization: inserted.specialization,
+          status: inserted.status,
+          email: inserted.email,
+          linkedAccount: false,
+          activeCaseCount: 0,
+        };
+      });
+    });
+  },
+
+  async updateTeamMember(orgId, memberCode, updates, actor) {
+    return wrapDb(async () => {
+      return db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(organizationMembers)
+          .where(
+            and(
+              eq(organizationMembers.organizationId, orgId),
+              eq(organizationMembers.memberCode, memberCode),
+            ),
+          )
+          .limit(1);
+        if (!existing) return null;
+
+        // Prevent an Admin from demoting the last remaining Admin in the org
+        if (updates.rbacRole && existing.rbacRole === "Admin" && updates.rbacRole !== "Admin") {
+          const admins = await tx
+            .select()
+            .from(organizationMembers)
+            .where(
+              and(
+                eq(organizationMembers.organizationId, orgId),
+                eq(organizationMembers.rbacRole, "Admin"),
+              ),
+            );
+          if (admins.length <= 1) {
+            throw new DomainError(
+              400,
+              "last_admin",
+              "Cannot demote the last remaining Admin in this organization.",
+            );
+          }
+        }
+
+        const patch: Partial<typeof organizationMembers.$inferInsert> = {
+          updatedAt: new Date(),
+        };
+        const changes: Record<string, { old: unknown; new: unknown }> = {};
+
+        if (updates.rbacRole && updates.rbacRole !== existing.rbacRole) {
+          patch.rbacRole = updates.rbacRole;
+          changes.rbacRole = { old: existing.rbacRole, new: updates.rbacRole };
+        }
+        if (updates.status && updates.status !== existing.status) {
+          patch.status = updates.status;
+          changes.status = { old: existing.status, new: updates.status };
+        }
+        if (updates.jobTitle && updates.jobTitle !== existing.jobTitle) {
+          patch.jobTitle = updates.jobTitle;
+          changes.jobTitle = { old: existing.jobTitle, new: updates.jobTitle };
+        }
+        if (updates.team && updates.team !== existing.team) {
+          patch.team = updates.team;
+          changes.team = { old: existing.team, new: updates.team };
+        }
+
+        const [updated] = await tx
+          .update(organizationMembers)
+          .set(patch)
+          .where(
+            and(
+              eq(organizationMembers.organizationId, orgId),
+              eq(organizationMembers.id, existing.id),
+            ),
+          )
+          .returning();
+
+        if (Object.keys(changes).length > 0) {
+          await tx.insert(auditLogs).values({
+            organizationId: orgId,
+            caseId: null,
+            caseNumber: null,
+            action: "MEMBER_ROLE_UPDATED",
+            actor: actor.displayName,
+            actorUid: actor.uid,
+            changesJson: { memberCode: updated.memberCode, email: updated.email, ...changes },
+          });
+        }
+
+        return {
+          id: updated.memberCode,
+          name: updated.name,
+          role: updated.jobTitle,
+          rbacRole: updated.rbacRole,
+          team: updated.team,
+          specialization: updated.specialization,
+          status: updated.status,
+          email: updated.email,
+          linkedAccount: Boolean(updated.userUid),
+        };
+      });
     });
   },
 
@@ -1840,7 +2004,7 @@ export const pgRepository: CyberTraceRepository = {
 
   async buildAssistantContext(orgId, caseId) {
     return wrapDb(async () => {
-      const [activeCaseRows, evRows, eventRows, members] = await Promise.all([
+      const [activeCaseRows, rawEvRows, rawEventRows, members] = await Promise.all([
         db
           .select()
           .from(cases)
@@ -1861,6 +2025,10 @@ export const pgRepository: CyberTraceRepository = {
           .from(organizationMembers)
           .where(eq(organizationMembers.organizationId, orgId)),
       ]);
+
+      const activeCaseIds = new Set(activeCaseRows.map((c) => c.id));
+      const evRows = rawEvRows.filter((item) => activeCaseIds.has(item.caseId));
+      const eventRows = rawEventRows.filter((item) => activeCaseIds.has(item.caseId));
 
       const teamSummary = members.map((m) => ({
         id: m.memberCode,

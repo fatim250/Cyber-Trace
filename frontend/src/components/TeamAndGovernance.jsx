@@ -124,7 +124,15 @@ export function InvestigatorsPage() {
       )}
 
       <div className="team-grid">
-        {team.map((member) => {
+        {!loading && team.length === 0 ? (
+          <section className="panel">
+            <div className="case-empty">
+              <span className="empty-state-mark"><Icon name="cases" size={18} /></span>
+              <strong>No investigators registered</strong>
+              <p>Invite a team member by Google email to assign workspace access and track case ownership.</p>
+            </div>
+          </section>
+        ) : team.map((member) => {
           const isCurrentUser =
             profile?.email && member.email?.toLowerCase() === profile.email.toLowerCase();
           return (
@@ -264,9 +272,11 @@ export function AuditLogsPage() {
   const [query, setQuery] = useState("");
   const [actionFilter, setActionFilter] = useState("");
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError("");
     try {
       const [logRes, caseRes] = await Promise.all([
         getAuditLogs({ query, action: actionFilter }),
@@ -274,6 +284,8 @@ export function AuditLogsPage() {
       ]);
       setLogs(logRes.items || []);
       setCases(caseRes.items || []);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load audit logs.");
     } finally {
       setLoading(false);
     }
@@ -285,7 +297,7 @@ export function AuditLogsPage() {
 
   return (
     <WorkspaceLayout
-      mode={loading ? "loading" : "live"}
+      mode={loading ? "loading" : error ? "unavailable" : "live"}
       cases={cases}
       query={query}
       onQueryChange={setQuery}
@@ -295,9 +307,16 @@ export function AuditLogsPage() {
         <div>
           <span className="eyebrow">GOVERNANCE & ACCOUNTABILITY</span>
           <h1>Audit Logs</h1>
-          <p>Immutable chronological record of verified user mutations across cases, evidence hashes, custody transfers, and RBAC updates.</p>
+          <p>Append-only chronological audit trail of verified user mutations across cases, evidence hashes, custody transfers, exports, and RBAC updates.</p>
         </div>
       </div>
+
+      {error && (
+        <div className="dashboard-error" role="alert">
+          <Icon name="findings" size={16} />
+          <div><strong>Audit log error</strong><p>{error}</p></div>
+        </div>
+      )}
 
       <section className="panel">
         <div className="case-list-toolbar">
@@ -322,7 +341,10 @@ export function AuditLogsPage() {
               <option value="CUSTODY_TRANSFERRED">Custody Transferred</option>
               <option value="EVENT_LOGGED">Event Logged</option>
               <option value="EVENT_UPDATED">Event Updated</option>
+              <option value="IOC_EXPORTED">IOC Bundle Exported</option>
+              <option value="REPORT_GENERATED">Report Generated</option>
               <option value="MEMBER_INVITED">Member Invited</option>
+              <option value="MEMBER_ACTIVATED">Member Activated</option>
               <option value="MEMBER_ROLE_UPDATED">Role Updated</option>
               <option value="ORGANIZATION_UPDATED">Organization Updated</option>
             </select>
@@ -334,6 +356,12 @@ export function AuditLogsPage() {
 
         {loading ? (
           <div className="case-loading">Loading audit logs…</div>
+        ) : logs.length === 0 ? (
+          <div className="case-empty">
+            <span className="empty-state-mark"><Icon name="timeline" size={18} /></span>
+            <strong>No audit records match</strong>
+            <p>Adjust your search term or action filter to inspect organization audit events.</p>
+          </div>
         ) : (
           <>
             <div className="table-scroll desktop-table-wrap">
@@ -387,12 +415,17 @@ export function ReportsPage() {
   const [selectedCase, setSelectedCase] = useState("");
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
+    setError("");
     getCases({ limit: 50 })
       .then((res) => {
         setCases(res.items || []);
         if (res.items?.[0]) setSelectedCase(res.items[0].caseNumber);
+      })
+      .catch((cause) => {
+        setError(cause instanceof Error ? cause.message : "Could not load workspace cases.");
       })
       .finally(() => setLoading(false));
   }, []);
@@ -400,8 +433,13 @@ export function ReportsPage() {
   useEffect(() => {
     if (!selectedCase) return;
     setLoading(true);
+    setError("");
     getCaseReport(selectedCase)
       .then(setReport)
+      .catch((cause) => {
+        setReport(null);
+        setError(cause instanceof Error ? cause.message : "Could not load forensic report.");
+      })
       .finally(() => setLoading(false));
   }, [selectedCase]);
 
@@ -504,6 +542,23 @@ export function ReportsPage() {
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="dashboard-error no-print" role="alert">
+          <Icon name="findings" size={16} />
+          <div><strong>Report error</strong><p>{error}</p></div>
+        </div>
+      )}
+
+      {!loading && !error && cases.length === 0 && (
+        <section className="panel no-print">
+          <div className="case-empty">
+            <span className="empty-state-mark"><Icon name="reports" size={18} /></span>
+            <strong>No investigation cases available</strong>
+            <p>Create an investigation case first to assemble and export a forensic dossier.</p>
+          </div>
+        </section>
+      )}
 
       {report && (
         <>

@@ -1,103 +1,88 @@
 # CyberTrace
 
-CyberTrace is a defensive digital forensics and cyber investigation platform.
-The frontend includes an investigation dashboard. The dashboard uses clearly
-labeled demonstration records unless an API base URL is configured.
+CyberTrace is a multi-tenant digital forensics and incident response (DFIR) platform built with **TypeScript, Express, Drizzle ORM, PostgreSQL**, **Firebase Google Authentication**, **React 19 + Vite**, and a server-side **Gemini Investigation Assistant**.
 
-## Project layout
+## Architecture Overview
 
-- `backend/app/api`: FastAPI routing and versioned API entry points.
-- `backend/app/core`: application configuration and shared infrastructure.
-- `backend/app/db`: SQLAlchemy base and database session utilities.
-- `backend/migrations`: Alembic schema migrations.
-- `backend/app/models`: database model package.
-- `backend/app/schemas`: Pydantic schema package.
-- `backend/app/services`: business logic package.
-- `backend/tests`: backend tests.
-- `frontend/src`: React application, shared styles, and components.
-- `frontend/src/data/demoDashboard.js`: isolated illustrative dashboard data.
-- `frontend/src/services/dashboardApi.js`: API loading and response validation.
-- `frontend/src/components/CaseManagement.jsx`: case list, details, and forms.
-- `frontend/src/services/casesApi.js`: live Case API requests; no demo fallback.
+- **Backend Entry & HTTP App**: `server.ts` starts Express on `PORT` (default `3000`) via `createApp()` in `src/app.ts`.
+- **Database Layer (PostgreSQL + Drizzle ORM)**:
+  - `src/db/index.ts` manages the `pg.Pool` connection using structured `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, and `SQL_DB_NAME` environment variables.
+  - `src/db/schema.ts` defines 8 relational tables (`organizations`, `users`, `organization_members`, `cases`, `evidence_items`, `custody_entries`, `timeline_events`, `audit_logs`) with organization scoping, foreign keys, and indexes.
+  - `src/db/repository.ts` wraps multi-step mutations in `db.transaction(...)` for atomic audit and custody updates.
+  - `src/db/drizzle.config.ts` targets PostgreSQL (`drizzle-kit push` / migrations under `drizzle/`).
+- **Authentication & Authorization**:
+  - `src/middleware/auth.ts` verifies Firebase ID tokens via `firebase-admin` (`src/lib/firebase-admin.ts`) and rejects missing, malformed, or expired Bearer tokens.
+  - `src/auth/rbac.ts` enforces 4 database-derived roles per organization: `Admin`, `Lead Investigator`, `Analyst`, and `Read-Only Auditor`.
+- **Security & Validation**:
+  - `src/middleware/security.ts` applies HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, API CSP), strict `CORS_ALLOWED_ORIGINS` enforcement, `X-Request-Id` correlation logging, and configurable rate limiting.
+  - `src/validation/schemas.ts` validates request bodies and rejects unexpected extra properties (`extra_forbidden`) against mass assignment.
+- **Threat Intel & AI Assistant**:
+  - `src/services/iocExport.ts` builds STIX 2.1 bundles and MISP event exports (`/api/v1/iocs/export`).
+  - `server/assistant.js` provides server-side Gemini streaming chat and structured log/case triage (`/api/v1/assistant/status`, `/chat`, `/analyze`) with bounded timeouts and untrusted-data isolation.
+- **Frontend (`frontend/`)**:
+  - React 19 + React Router + Tailwind CSS v4 + dark SOC design tokens (`frontend/src/styles.css`).
+  - Protected routes (`frontend/src/components/AuthContext.jsx`), case management, SHA-256 verification workspace, chain-of-custody ledger, timeline & log workbench, digital footprint IOC view, cyber team RBAC, audit logs, printable reports, and Forensic AI Command Room.
 
-## Development setup
+## Local Development Setup
 
-1. Copy `.env.example` to the root `.env` and `backend/.env`. These are
-   local-development credentials; change them before using sensitive data.
-2. Start MySQL 8 and wait for its health check:
+1. **Copy environment template**:
 
-   ```powershell
-   docker compose up -d --wait mysql
+   ```bash
+   cp .env.example .env
    ```
 
-3. Install dependencies, apply migrations, and start the backend:
+   Configure `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`, `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`, and optionally `GEMINI_API_KEY` (server-side AI secret).
 
-   ```powershell
-   cd backend
-   python -m pip install -e ".[dev]"
-   python -m alembic upgrade head
-   python -m uvicorn app.main:app --reload
+2. **Start local PostgreSQL 16 (optional Docker workflow)**:
+
+   ```bash
+   docker compose up -d --wait postgres
    ```
 
-4. In another terminal, install and start the frontend:
+3. **Install dependencies & push PostgreSQL schema**:
 
-   ```powershell
-   cd frontend
+   ```bash
    npm install
-   npm run dev
+   npx drizzle-kit push --config=src/db/drizzle.config.ts
    ```
 
-In addition to FastAPI's built-in documentation endpoints, the backend now
-exposes the Cases API. Database access is lazy: the API can start without a
-configured database, but case requests return an explicit service-unavailable
-error until `DATABASE_URL` is configured and the migration has been applied.
+4. **Build frontend & start the Express server**:
 
-## Case management
+   ```bash
+   npm run build
+   npm start
+   ```
 
-The Cases page uses live API data only; it never falls back to dashboard demo
-records. The development Vite server proxies `/api` to `http://127.0.0.1:8000`.
-For a deployed frontend, route `/api` to the backend on the same origin.
+   During frontend development with Vite (`npm --workspace=frontend run dev`), `/api` proxies cleanly to `http://127.0.0.1:3000` (`frontend/vite.config.js`).
 
-Available endpoints:
+## Health, Testing & Verification
 
-- `GET /health` — backend liveness.
-- `GET /health/ready` — checks database readiness.
-- `POST /api/v1/cases` — create a case.
-- `GET /api/v1/cases` — list/search/filter cases with `q`, `status`, `severity`,
-  `page`, and `size` (legacy `skip`/`limit` are also accepted).
-- `GET /api/v1/cases/metrics` — total, open, critical, and resolved counts.
-- `GET /api/v1/cases/{id}` — read case details and audit history. The path also
-  accepts the generated case number.
-- `PATCH /api/v1/cases/{id}` — edit case information and/or status.
-- `DELETE /api/v1/cases/{id}` — soft-delete a case while retaining its audit history.
+- **Liveness**: `GET /health` returns `{ "status": "ok" }`.
+- **Database Readiness**: `GET /health/ready` executes a bounded `SELECT 1` probe against PostgreSQL and returns `200 { "status": "ready", "checks": { "database": "ok" } }` or `503` if PostgreSQL is unreachable.
+- **Run Automated Tests**:
+  ```bash
+  npm test
+  ```
+- **Run Syntax & Build Verification**:
+  ```bash
+  npm run lint && npm run build
+  ```
 
-Case numbers are generated in the form `CT-YYYY-XXXXXXXX`. Existing records
-are migrated to `CT-YYYY-NNNN`, and their previous assigned-investigator value
-is retained as `assignedTo`. The audit actor is currently `system` because
-authentication and investigator accounts are not implemented. Do not expose
-this development API to untrusted networks until authentication and
-authorization are implemented.
+## Safe Schema Migrations & Rollback
 
-To verify a running backend, check `http://127.0.0.1:8000/health`, then
-`http://127.0.0.1:8000/health/ready`; the second endpoint requires a configured
-and reachable database. To run the backend tests, use `python -m pytest` from
-`backend`. API tests use an isolated in-memory SQLite database; the Alembic
-migrations also support SQLite tests, but deployment uses MySQL.
+Before running schema changes on a populated PostgreSQL database:
 
-## Dashboard data source
+1. Take a logical backup first:
+   ```bash
+   pg_dump -h "$SQL_HOST" -U "$SQL_ADMIN_USER" -d "$SQL_DB_NAME" -Fc -f backup-before-migration.dump
+   ```
+2. Review diffs with `npx drizzle-kit generate --config=src/db/drizzle.config.ts` and inspect generated SQL before applying.
+3. To roll back a failed schema migration cleanly, restore from your pre-migration dump:
+   ```bash
+   pg_restore -h "$SQL_HOST" -U "$SQL_ADMIN_USER" -d "$SQL_DB_NAME" --clean --if-exists backup-before-migration.dump
+   ```
 
-Without `VITE_CYBERTRACE_API_URL`, the dashboard explicitly uses demonstration
-data. The backend does not yet provide `GET /api/v1/dashboard/overview`; setting
-this variable before that endpoint exists will make the dashboard show a
-visible API error instead of its demo records. The Cases module independently
-uses the case endpoints above through the `/api` proxy.
+## Security & Operational Scope Notes
 
-The endpoint should return `metrics`, `cases`, `evidenceIntegrity`,
-`activityEvents`, and `analytics` fields. Evidence verification records are
-expected to include one current check per evidence item, with an
-`evidenceItemId`, `comparisonPerformed`, `algorithm`, and `sha256Matches`
-field. A result is counted as a verified SHA-256 match only when the check
-reports `comparisonPerformed: true`, `algorithm: "SHA-256"`, and
-`sha256Matches: true`. No such endpoint currently exists in the backend, so the
-dashboard remains in demonstration mode unless one is implemented and
-explicitly configured.
+- **Audit Trail**: Audit events are recorded in PostgreSQL `audit_logs` on every mutation, report generation, and IOC export as an append-only application convention (not cryptographically hash-chained WORM storage).
+- **Evidence Integrity**: SHA-256 verification compares observed digests against registered expected digests to verify bit-level integrity; source authenticity and physical acquisition custody remain operational investigator responsibilities.

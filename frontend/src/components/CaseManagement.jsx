@@ -442,6 +442,8 @@ function CaseListPage() {
 
 function CaseFormPage({ editing = false }) {
   const navigate = useNavigate();
+  const { hasPermission } = useAuth();
+  const canWrite = hasPermission("write_investigations");
   const { caseNumber = "" } = useParams();
   const [record, setRecord] = useState(null);
   const [values, setValues] = useState(makeEmptyForm);
@@ -451,11 +453,12 @@ function CaseFormPage({ editing = false }) {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    if (!canWrite) return;
     getTeam().then((res) => setTeamMembers(res.items || [])).catch(() => {});
-  }, []);
+  }, [canWrite]);
 
   useEffect(() => {
-    if (!editing) return undefined;
+    if (!editing || !canWrite) return undefined;
     const controller = new AbortController();
     setLoading(true);
     getCase(caseNumber, { signal: controller.signal })
@@ -477,7 +480,7 @@ function CaseFormPage({ editing = false }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [caseNumber, editing]);
+  }, [caseNumber, canWrite, editing]);
 
   const handleChange = (event) => {
     setValues((current) => ({ ...current, [event.target.name]: event.target.value }));
@@ -485,6 +488,7 @@ function CaseFormPage({ editing = false }) {
 
   const handleSubmit = async (event) => {
     event.preventDefault();
+    if (!canWrite) return;
     setSaving(true);
     setError("");
     try {
@@ -498,6 +502,28 @@ function CaseFormPage({ editing = false }) {
       setSaving(false);
     }
   };
+
+  if (!canWrite) {
+    return (
+      <WorkspaceLayout mode="live" pageTitle="Permission required" showSearch={false}>
+        <div className="page-heading">
+          <div>
+            <span className="eyebrow">ACCESS CONTROL</span>
+            <h1>Read-only workspace role</h1>
+            <p>Creating or editing investigation cases requires Analyst, Lead Investigator, or Admin permissions.</p>
+          </div>
+          <Link className="secondary-button" to="/cases">Back to cases</Link>
+        </div>
+        <div className="dashboard-error" role="alert">
+          <Icon name="findings" size={18} />
+          <div>
+            <strong>Insufficient permission</strong>
+            <p>Your account is restricted to read-only access and cannot modify investigation records.</p>
+          </div>
+        </div>
+      </WorkspaceLayout>
+    );
+  }
 
   return (
     <WorkspaceLayout

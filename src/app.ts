@@ -13,13 +13,10 @@ import {
 import {
   listRolePermissions,
   RBAC_ROLES,
-  RBAC_ROLE_SET,
   requirePermission,
   type RbacRole,
 } from "./auth/rbac.ts";
 import {
-  CASE_SEVERITIES,
-  CASE_STATUSES,
   DomainError,
   pgRepository,
   type CyberTraceRepository,
@@ -30,238 +27,144 @@ import {
   type AuthenticatedRequest,
   type TokenVerifier,
 } from "./middleware/auth.ts";
+import {
+  createCorsMiddleware,
+  createDesktopTokenMiddleware,
+  createRateLimiter,
+  createRequestCorrelationMiddleware,
+  securityHeaders,
+  type RequestWithContext,
+} from "./middleware/security.ts";
 import { buildMispEvent, buildStix21Bundle } from "./services/iocExport.ts";
+import {
+  CASE_SEVERITIES,
+  CASE_STATUSES,
+  makeDetail,
+  parseAssistantAnalyzePayload,
+  parseAssistantChatPayload,
+  parseCaseCreatePayload,
+  parseCaseUpdatePayload,
+  parseCustodyCreatePayload,
+  parseEvidenceCreatePayload,
+  parseEvidenceVerifyPayload,
+  parseEventCreatePayload,
+  parseEventUpdatePayload,
+  parseOrganizationUpdatePayload,
+  parseTeamAddPayload,
+  parseTeamUpdatePayload,
+  validationError,
+} from "./validation/schemas.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, "..");
-const FRONTEND_DIST_DIR = path.join(ROOT_DIR, "frontend", "dist");
 
-const CREATE_FIELDS = new Set([
-  "title",
-  "description",
-  "status",
-  "severity",
-  "assignedTo",
-  "assigned_to",
-  "reporterName",
-  "reporter_name",
-]);
-
-function makeDetail(loc: string[], message: string, type = "value_error") {
-  return { location: loc, message, type };
+function resolveRootDir(): string {
+  const oneUp = path.resolve(__dirname, "..");
+  if (fs.existsSync(path.join(oneUp, "package.json"))) {
+    return oneUp;
+  }
+  const twoUp = path.resolve(__dirname, "..", "..");
+  if (fs.existsSync(path.join(twoUp, "package.json"))) {
+    return twoUp;
+  }
+  return oneUp;
 }
 
-function validationError(details: Array<{ location: string[]; message: string; type: string }>) {
-  return {
-    error: {
-      code: "validation_error",
-      message: details[0]?.message || "Request validation failed.",
-      details,
-    },
-  };
-}
+const ROOT_DIR = resolveRootDir();
+const DEFAULT_FRONTEND_DIST_DIR = path.join(ROOT_DIR, "frontend", "dist");
 
-function normalizeOptionalString(
-  value: unknown,
-  fieldName: string,
-  maxLength: number,
-  details: Array<{ location: string[]; message: string; type: string }>,
-): string | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  if (typeof value !== "string") {
-    details.push(makeDetail(["body", fieldName], "Input should be a valid string", "string_type"));
-    return undefined;
-  }
-  const trimmed = value.trim();
-  if (trimmed.length > maxLength) {
-    details.push(
-      makeDetail(
-        ["body", fieldName],
-        `String should have at most ${maxLength} characters`,
-        "string_too_long",
-      ),
-    );
-    return undefined;
-  }
-  return trimmed || null;
-}
-
-function parseCreatePayload(body: Record<string, unknown>) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { errors: [makeDetail(["body"], "Request body must be a JSON object", "dict_type")] };
-  }
-
-  const details: Array<{ location: string[]; message: string; type: string }> = [];
-  for (const key of Object.keys(body)) {
-    if (!CREATE_FIELDS.has(key)) {
-      details.push(makeDetail(["body", key], "Extra inputs are not permitted", "extra_forbidden"));
-    }
-  }
-
-  let title = "";
-  if (body.title === undefined) {
-    details.push(makeDetail(["body", "title"], "Field required", "missing"));
-  } else if (typeof body.title !== "string") {
-    details.push(makeDetail(["body", "title"], "Input should be a valid string", "string_type"));
-  } else {
-    title = body.title.trim();
-    if (!title) {
-      details.push(makeDetail(["body", "title"], "A case title is required.", "string_too_short"));
-    } else if (title.length > 200) {
-      details.push(makeDetail(["body", "title"], "String should have at most 200 characters", "string_too_long"));
-    }
-  }
-
-  const description = normalizeOptionalString(body.description, "description", 10000, details);
-  const rawAssignedTo = body.assignedTo !== undefined ? body.assignedTo : body.assigned_to;
-  const assignedTo = normalizeOptionalString(rawAssignedTo, "assignedTo", 160, details);
-  const rawReporterName = body.reporterName !== undefined ? body.reporterName : body.reporter_name;
-  const reporterName = normalizeOptionalString(rawReporterName, "reporterName", 160, details);
-
-  let status = "OPEN";
-  if (body.status !== undefined) {
-    if (typeof body.status !== "string" || !CASE_STATUSES.has(body.status.trim())) {
-      details.push(makeDetail(["body", "status"], "Invalid case status.", "enum"));
-    } else {
-      status = body.status.trim();
-    }
-  }
-
-  let severity = "MEDIUM";
-  if (body.severity !== undefined) {
-    if (typeof body.severity !== "string" || !CASE_SEVERITIES.has(body.severity.trim())) {
-      details.push(makeDetail(["body", "severity"], "Invalid case severity.", "enum"));
-    } else {
-      severity = body.severity.trim();
-    }
-  }
-
-  if (details.length > 0) {
-    return { errors: details };
-  }
-
-  return {
-    data: {
-      title,
-      description: description ?? null,
-      status,
-      severity,
-      assignedTo: assignedTo ?? null,
-      reporterName: reporterName ?? null,
-    },
-  };
-}
-
-function parseUpdatePayload(body: Record<string, unknown>) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { errors: [makeDetail(["body"], "Request body must be a JSON object", "dict_type")] };
-  }
-
-  const keys = Object.keys(body);
-  const details: Array<{ location: string[]; message: string; type: string }> = [];
-  for (const key of keys) {
-    if (!CREATE_FIELDS.has(key)) {
-      details.push(makeDetail(["body", key], "Extra inputs are not permitted", "extra_forbidden"));
-    }
-  }
-
-  if (keys.length === 0) {
-    details.push(makeDetail(["body"], "At least one case field must be provided.", "value_error"));
-  }
-
-  const updates: Record<string, string | null> = {};
-
-  if ("title" in body) {
-    if (body.title === null) {
-      details.push(makeDetail(["body", "title"], "Title cannot be null.", "value_error"));
-    } else if (typeof body.title !== "string") {
-      details.push(makeDetail(["body", "title"], "Input should be a valid string", "string_type"));
-    } else {
-      const trimmed = body.title.trim();
-      if (!trimmed) {
-        details.push(makeDetail(["body", "title"], "A case title cannot be blank.", "string_too_short"));
-      } else if (trimmed.length > 200) {
-        details.push(makeDetail(["body", "title"], "String should have at most 200 characters", "string_too_long"));
-      } else {
-        updates.title = trimmed;
-      }
-    }
-  }
-
-  if ("description" in body) {
-    const val = normalizeOptionalString(body.description, "description", 10000, details);
-    if (val !== undefined) updates.description = val;
-  }
-
-  if ("assignedTo" in body || "assigned_to" in body) {
-    const raw = "assignedTo" in body ? body.assignedTo : body.assigned_to;
-    const val = normalizeOptionalString(raw, "assignedTo", 160, details);
-    if (val !== undefined) updates.assignedTo = val;
-  }
-
-  if ("reporterName" in body || "reporter_name" in body) {
-    const raw = "reporterName" in body ? body.reporterName : body.reporter_name;
-    const val = normalizeOptionalString(raw, "reporterName", 160, details);
-    if (val !== undefined) updates.reporterName = val;
-  }
-
-  if ("status" in body) {
-    if (body.status === null) {
-      details.push(makeDetail(["body", "status"], "Status cannot be null.", "value_error"));
-    } else if (typeof body.status !== "string" || !CASE_STATUSES.has(body.status.trim())) {
-      details.push(makeDetail(["body", "status"], "Invalid case status.", "enum"));
-    } else {
-      updates.status = body.status.trim();
-    }
-  }
-
-  if ("severity" in body) {
-    if (body.severity === null) {
-      details.push(makeDetail(["body", "severity"], "Severity cannot be null.", "value_error"));
-    } else if (typeof body.severity !== "string" || !CASE_SEVERITIES.has(body.severity.trim())) {
-      details.push(makeDetail(["body", "severity"], "Invalid case severity.", "enum"));
-    } else {
-      updates.severity = body.severity.trim();
-    }
-  }
-
-  if (details.length > 0) {
-    return { errors: details };
-  }
-
-  return { data: updates };
-}
-
-function handleRouteError(res: Response, error: unknown, fallbackMessage: string) {
+function handleRouteError(
+  req: RequestWithContext,
+  res: Response,
+  error: unknown,
+  fallbackMessage: string,
+) {
   if (error instanceof DomainError) {
     return res.status(error.status).json({
       error: { code: error.code, message: error.message },
     });
   }
-  console.error(fallbackMessage, error);
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      event: "route_error",
+      requestId: req.requestId || null,
+      path: req.path,
+      message: error instanceof Error ? error.message.slice(0, 160) : fallbackMessage,
+    }),
+  );
   return res.status(500).json({
     error: { code: "internal_error", message: fallbackMessage },
   });
+}
+
+async function safeRecordAudit(
+  repository: CyberTraceRepository,
+  orgId: number,
+  entry: Parameters<CyberTraceRepository["recordAuditEvent"]>[1],
+) {
+  try {
+    await repository.recordAuditEvent(orgId, entry);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "warn",
+        event: "audit_log_write_failed",
+        action: entry.action,
+        message: error instanceof Error ? error.message.slice(0, 120) : "unknown",
+      }),
+    );
+  }
 }
 
 export interface CreateAppOptions {
   repository?: CyberTraceRepository;
   verifyToken?: TokenVerifier;
   serveFrontend?: boolean;
+  frontendDistDir?: string;
+  allowFrontendAutoBuild?: boolean;
+  desktopToken?: string;
+  allowedOrigins?: string[];
+  rateLimitMax?: number;
+  aiRateLimitMax?: number;
+  rateLimitWindowMs?: number;
+  enableRequestLogs?: boolean;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const repository = options.repository ?? pgRepository;
   const verifyToken = options.verifyToken ?? defaultTokenVerifier;
   const serveFrontend = options.serveFrontend ?? true;
+  const frontendDistDir =
+    options.frontendDistDir ??
+    (process.env.CYBERTRACE_FRONTEND_DIST?.trim()
+      ? path.resolve(process.env.CYBERTRACE_FRONTEND_DIST.trim())
+      : DEFAULT_FRONTEND_DIST_DIR);
+  const desktopToken = options.desktopToken ?? process.env.CYBERTRACE_DESKTOP_TOKEN;
+  const requireDesktopToken = createDesktopTokenMiddleware(desktopToken);
+
+  const rateLimitWindowMs =
+    options.rateLimitWindowMs ?? (Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000);
+  const apiRateLimitMax = options.rateLimitMax ?? (Number(process.env.RATE_LIMIT_MAX) || 180);
+  const aiRateLimitMax = options.aiRateLimitMax ?? (Number(process.env.AI_RATE_LIMIT_MAX) || 30);
 
   const app = express();
+  app.disable("x-powered-by");
+
+  app.use(createRequestCorrelationMiddleware({ enableLogs: options.enableRequestLogs }));
+  app.use(securityHeaders);
+  app.use(createCorsMiddleware(options.allowedOrigins));
   app.use(express.json({ limit: "2mb" }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (err instanceof SyntaxError && "status" in err && (err as { status?: number }).status === 400 && "body" in err) {
+    if (
+      err instanceof SyntaxError &&
+      "status" in err &&
+      (err as { status?: number }).status === 400 &&
+      "body" in err
+    ) {
       return res
         .status(422)
         .json(validationError([makeDetail(["body"], "Invalid JSON payload.", "json_invalid")]));
@@ -273,12 +176,31 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ status: "ok" });
   });
 
-  app.get("/health/ready", (_req, res) => {
-    res.json({ status: "ready" });
+  app.get("/health/ready", requireDesktopToken, async (_req, res) => {
+    try {
+      await repository.checkReadiness();
+      return res.json({ status: "ready", checks: { database: "ok" } });
+    } catch {
+      return res.status(503).json({
+        status: "unavailable",
+        checks: { database: "unavailable" },
+      });
+    }
+  });
+
+  const apiLimiter = createRateLimiter({
+    windowMs: rateLimitWindowMs,
+    max: apiRateLimitMax,
+    keyPrefix: "api",
+  });
+  const aiLimiter = createRateLimiter({
+    windowMs: rateLimitWindowMs,
+    max: aiRateLimitMax,
+    keyPrefix: "ai",
   });
 
   const requireAuth = createRequireAuth(repository, verifyToken);
-  app.use("/api/v1", requireAuth);
+  app.use("/api/v1", requireDesktopToken, requireAuth, apiLimiter);
 
   // Authenticated User & Organization Profile
   app.get("/api/v1/auth/me", (req: AuthenticatedRequest, res) => {
@@ -294,22 +216,16 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/organization",
     requirePermission("manage_team"),
     async (req: AuthenticatedRequest, res) => {
-      const auth = req.auth!;
-      const rawName = req.body?.name;
-      if (typeof rawName !== "string" || !rawName.trim() || rawName.trim().length > 120) {
-        return res
-          .status(422)
-          .json(
-            validationError([
-              makeDetail(["body", "name"], "Organization name must be between 1 and 120 characters."),
-            ]),
-          );
+      const parsed = parseOrganizationUpdatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
+      const auth = req.auth!;
       try {
-        const updated = await repository.updateOrganization(auth.organizationId, rawName.trim(), auth);
+        const updated = await repository.updateOrganization(auth.organizationId, parsed.data!.name, auth);
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not update organization settings.");
+        return handleRouteError(req, res, error, "Could not update organization settings.");
       }
     },
   );
@@ -323,7 +239,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const overview = await repository.buildDashboardOverview(req.auth!);
         return res.json(overview);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load dashboard overview.");
+        return handleRouteError(req, res, error, "Could not load dashboard overview.");
       }
     },
   );
@@ -395,7 +311,7 @@ export function createApp(options: CreateAppOptions = {}) {
         });
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not fetch cases.");
+        return handleRouteError(req, res, error, "Could not fetch cases.");
       }
     },
   );
@@ -408,7 +324,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const metrics = await repository.getCaseMetrics(req.auth!.organizationId);
         return res.json(metrics);
       } catch (error) {
-        return handleRouteError(res, error, "Could not fetch case metrics.");
+        return handleRouteError(req, res, error, "Could not fetch case metrics.");
       }
     },
   );
@@ -417,7 +333,7 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/cases",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const parsed = parseCreatePayload(req.body);
+      const parsed = parseCaseCreatePayload(req.body);
       if (parsed.errors) {
         return res.status(422).json(validationError(parsed.errors));
       }
@@ -425,7 +341,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const created = await repository.createCase(req.auth!.organizationId, parsed.data!, req.auth!);
         return res.status(201).json(created);
       } catch (error) {
-        return handleRouteError(res, error, "Could not create case.");
+        return handleRouteError(req, res, error, "Could not create case.");
       }
     },
   );
@@ -441,7 +357,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(detail);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load case detail.");
+        return handleRouteError(req, res, error, "Could not load case detail.");
       }
     },
   );
@@ -450,7 +366,7 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/cases/:caseId",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const parsed = parseUpdatePayload(req.body);
+      const parsed = parseCaseUpdatePayload(req.body);
       if (parsed.errors) {
         return res.status(422).json(validationError(parsed.errors));
       }
@@ -466,7 +382,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not update case.");
+        return handleRouteError(req, res, error, "Could not update case.");
       }
     },
   );
@@ -486,7 +402,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.status(204).send();
       } catch (error) {
-        return handleRouteError(res, error, "Could not delete case.");
+        return handleRouteError(req, res, error, "Could not delete case.");
       }
     },
   );
@@ -496,13 +412,13 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/evidence",
     requirePermission("read"),
     async (req: AuthenticatedRequest, res) => {
-      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim() : "";
-      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim().slice(0, 64) : "";
+      const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
       try {
         const result = await repository.listEvidence(req.auth!.organizationId, { caseNumber, q });
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load evidence items.");
+        return handleRouteError(req, res, error, "Could not load evidence items.");
       }
     },
   );
@@ -511,50 +427,20 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/evidence",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const { name, caseNumber, artifactType, sourceHost, sizeBytes, expectedSha256, observedSha256, notes } =
-        req.body || {};
-      if (typeof name !== "string" || !name.trim()) {
-        return res.status(422).json(validationError([makeDetail(["body", "name"], "Evidence name is required.")]));
-      }
-      if (typeof caseNumber !== "string" || !caseNumber.trim()) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "caseNumber"], "A valid active case number is required.")]));
-      }
-      const expected = typeof expectedSha256 === "string" ? expectedSha256.trim().toLowerCase() : "";
-      if (!/^[a-f0-9]{64}$/.test(expected)) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "expectedSha256"], "Expected SHA-256 must be a 64-character hex digest.")]));
-      }
-      const observed =
-        typeof observedSha256 === "string" && observedSha256.trim()
-          ? observedSha256.trim().toLowerCase()
-          : null;
-      if (observed && !/^[a-f0-9]{64}$/.test(observed)) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "observedSha256"], "Observed SHA-256 must be a 64-character hex digest.")]));
+      const parsed = parseEvidenceCreatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
 
       try {
         const record = await repository.createEvidence(
           req.auth!.organizationId,
-          {
-            name: name.trim(),
-            caseNumber: caseNumber.trim(),
-            artifactType: typeof artifactType === "string" && artifactType.trim() ? artifactType.trim() : "Log Artifact",
-            sourceHost: typeof sourceHost === "string" && sourceHost.trim() ? sourceHost.trim() : "Unspecified host",
-            sizeBytes: Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) >= 0 ? Number(sizeBytes) : 0,
-            expectedSha256: expected,
-            observedSha256: observed,
-            notes: typeof notes === "string" ? notes.trim() : "",
-          },
+          parsed.data!,
           req.auth!,
         );
         return res.status(201).json(record);
       } catch (error) {
-        return handleRouteError(res, error, "Could not register evidence item.");
+        return handleRouteError(req, res, error, "Could not register evidence item.");
       }
     },
   );
@@ -563,18 +449,15 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/evidence/:evidenceId/verify",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const observed =
-        typeof req.body?.observedSha256 === "string" ? req.body.observedSha256.trim().toLowerCase() : "";
-      if (!/^[a-f0-9]{64}$/.test(observed)) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "observedSha256"], "Observed SHA-256 must be a 64-character hex digest.")]));
+      const parsed = parseEvidenceVerifyPayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
       try {
         const updated = await repository.verifyEvidence(
           req.auth!.organizationId,
           String(req.params.evidenceId),
-          observed,
+          parsed.data!.observedSha256,
           req.auth!,
         );
         if (!updated) {
@@ -582,7 +465,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not verify evidence item.");
+        return handleRouteError(req, res, error, "Could not verify evidence item.");
       }
     },
   );
@@ -591,19 +474,15 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/evidence/:evidenceId/custody",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const action = typeof req.body?.action === "string" ? req.body.action.trim() : "";
-      const custodian = typeof req.body?.custodian === "string" ? req.body.custodian.trim() : "";
-      const notes = typeof req.body?.notes === "string" ? req.body.notes.trim() : "";
-      if (!action || !custodian) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body"], "Custody action and custodian are required.")]));
+      const parsed = parseCustodyCreatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
       try {
         const updated = await repository.addCustodyEntry(
           req.auth!.organizationId,
           String(req.params.evidenceId),
-          { action, custodian, notes },
+          parsed.data!,
           req.auth!,
         );
         if (!updated) {
@@ -611,7 +490,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not record custody entry.");
+        return handleRouteError(req, res, error, "Could not record custody entry.");
       }
     },
   );
@@ -621,14 +500,14 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/events",
     requirePermission("read"),
     async (req: AuthenticatedRequest, res) => {
-      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim() : "";
-      const recordType = typeof req.query.recordType === "string" ? req.query.recordType.trim() : "";
-      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim().slice(0, 64) : "";
+      const recordType = typeof req.query.recordType === "string" ? req.query.recordType.trim().slice(0, 64) : "";
+      const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
       try {
         const result = await repository.listEvents(req.auth!.organizationId, { caseNumber, recordType, q });
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load timeline events.");
+        return handleRouteError(req, res, error, "Could not load timeline events.");
       }
     },
   );
@@ -637,54 +516,20 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/events",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const { caseNumber, eventType, recordType, description, sourceEvidence, analysisStatus, indicators } =
-        req.body || {};
-      if (typeof caseNumber !== "string" || !caseNumber.trim()) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "caseNumber"], "A valid active case number is required.")]));
+      const parsed = parseEventCreatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
-      if (typeof description !== "string" || !description.trim()) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "description"], "Event description is required.")]));
-      }
-
-      const normalizedIndicators = Array.isArray(indicators)
-        ? indicators
-            .filter(
-              (i: unknown): i is { type: string; value: string } =>
-                Boolean(i) &&
-                typeof (i as { type?: unknown }).type === "string" &&
-                typeof (i as { value?: unknown }).value === "string" &&
-                Boolean((i as { value: string }).value.trim()),
-            )
-            .map((i) => ({ type: i.type.trim().toLowerCase(), value: i.value.trim() }))
-        : [];
 
       try {
         const record = await repository.createEvent(
           req.auth!.organizationId,
-          {
-            caseNumber: caseNumber.trim(),
-            eventType: typeof eventType === "string" && eventType.trim() ? eventType.trim() : "Investigation update",
-            recordType: recordType === "Analytical finding" ? "Analytical finding" : "Recorded fact",
-            description: description.trim(),
-            sourceEvidence:
-              typeof sourceEvidence === "string" && sourceEvidence.trim()
-                ? sourceEvidence.trim()
-                : "Manual analyst entry",
-            analysisStatus:
-              typeof analysisStatus === "string" && analysisStatus.trim()
-                ? analysisStatus.trim()
-                : "Pending review",
-            indicators: normalizedIndicators,
-          },
+          parsed.data!,
           req.auth!,
         );
         return res.status(201).json(record);
       } catch (error) {
-        return handleRouteError(res, error, "Could not log timeline event.");
+        return handleRouteError(req, res, error, "Could not log timeline event.");
       }
     },
   );
@@ -693,18 +538,15 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/events/:eventId",
     requirePermission("write_investigations"),
     async (req: AuthenticatedRequest, res) => {
-      const { analysisStatus, recordType } = req.body || {};
+      const parsed = parseEventUpdatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
+      }
       try {
         const updated = await repository.updateEvent(
           req.auth!.organizationId,
           String(req.params.eventId),
-          {
-            analysisStatus: typeof analysisStatus === "string" && analysisStatus.trim() ? analysisStatus.trim() : undefined,
-            recordType:
-              recordType === "Recorded fact" || recordType === "Analytical finding"
-                ? recordType
-                : undefined,
-          },
+          parsed.data!,
           req.auth!,
         );
         if (!updated) {
@@ -712,7 +554,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not update timeline event.");
+        return handleRouteError(req, res, error, "Could not update timeline event.");
       }
     },
   );
@@ -721,12 +563,12 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/iocs",
     requirePermission("read"),
     async (req: AuthenticatedRequest, res) => {
-      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim() : "";
+      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim().slice(0, 64) : "";
       try {
         const result = await repository.listIocs(req.auth!.organizationId, { caseNumber });
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load indicators.");
+        return handleRouteError(req, res, error, "Could not load indicators.");
       }
     },
   );
@@ -736,7 +578,10 @@ export function createApp(options: CreateAppOptions = {}) {
     requirePermission("read"),
     async (req: AuthenticatedRequest, res) => {
       const format = typeof req.query.format === "string" ? req.query.format.trim().toLowerCase() : "stix";
-      const caseNumber = typeof req.query.caseNumber === "string" ? req.query.caseNumber.trim().toUpperCase() : "";
+      const caseNumber =
+        typeof req.query.caseNumber === "string"
+          ? req.query.caseNumber.trim().toUpperCase().slice(0, 64)
+          : "";
 
       if (format !== "stix" && format !== "misp") {
         return res
@@ -746,8 +591,20 @@ export function createApp(options: CreateAppOptions = {}) {
 
       try {
         const { items } = await repository.listIocs(req.auth!.organizationId, { caseNumber });
-        const scopeSlug = caseNumber ? caseNumber.toLowerCase() : "workspace";
+        const scopeSlug = (caseNumber || "workspace").replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase();
         res.setHeader("X-Content-Type-Options", "nosniff");
+
+        await safeRecordAudit(repository, req.auth!.organizationId, {
+          caseNumber: caseNumber || null,
+          action: "IOC_EXPORTED",
+          actor: req.auth!.displayName,
+          actorUid: req.auth!.uid,
+          changesJson: {
+            format,
+            indicatorCount: items.length,
+            correlationId: req.requestId || null,
+          },
+        });
 
         if (format === "stix") {
           const bundle = buildStix21Bundle(items, {
@@ -767,7 +624,7 @@ export function createApp(options: CreateAppOptions = {}) {
         res.setHeader("Content-Disposition", `attachment; filename="cybertrace-${scopeSlug}-misp.json"`);
         return res.json(mispEvent);
       } catch (error) {
-        return handleRouteError(res, error, "Could not export indicators.");
+        return handleRouteError(req, res, error, "Could not export indicators.");
       }
     },
   );
@@ -781,7 +638,7 @@ export function createApp(options: CreateAppOptions = {}) {
         const result = await repository.listTeam(req.auth!.organizationId);
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load team roster.");
+        return handleRouteError(req, res, error, "Could not load team roster.");
       }
     },
   );
@@ -790,42 +647,20 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/team",
     requirePermission("manage_team"),
     async (req: AuthenticatedRequest, res) => {
-      const { name, role, rbacRole, team, specialization, status, email } = req.body || {};
-      if (typeof name !== "string" || !name.trim() || typeof role !== "string" || !role.trim()) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body"], "Team member name and job title are required.")]));
+      const parsed = parseTeamAddPayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
-      if (rbacRole !== undefined && (typeof rbacRole !== "string" || !RBAC_ROLE_SET.has(rbacRole.trim()))) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "rbacRole"], `RBAC role must be one of: ${RBAC_ROLES.join(", ")}.`)]));
-      }
-      const normalizedEmail =
-        typeof email === "string" && email.trim()
-          ? email.trim().toLowerCase()
-          : `${name.trim().toLowerCase().replace(/\s+/g, ".")}@cybertrace.local`;
 
       try {
         const created = await repository.addTeamMember(
           req.auth!.organizationId,
-          {
-            name: name.trim(),
-            role: role.trim(),
-            rbacRole: typeof rbacRole === "string" ? rbacRole.trim() : "Analyst",
-            team: typeof team === "string" && team.trim() ? team.trim() : "Security Operations",
-            specialization:
-              typeof specialization === "string" && specialization.trim()
-                ? specialization.trim()
-                : "General DFIR",
-            status: typeof status === "string" && status.trim() ? status.trim() : "Active",
-            email: normalizedEmail,
-          },
+          parsed.data!,
           req.auth!,
         );
         return res.status(201).json(created);
       } catch (error) {
-        return handleRouteError(res, error, "Could not add team member.");
+        return handleRouteError(req, res, error, "Could not add team member.");
       }
     },
   );
@@ -834,23 +669,16 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/team/:memberCode",
     requirePermission("manage_team"),
     async (req: AuthenticatedRequest, res) => {
-      const { rbacRole, status, role, team } = req.body || {};
-      if (rbacRole !== undefined && (typeof rbacRole !== "string" || !RBAC_ROLE_SET.has(rbacRole.trim()))) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "rbacRole"], `RBAC role must be one of: ${RBAC_ROLES.join(", ")}.`)]));
+      const parsed = parseTeamUpdatePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
 
       try {
         const updated = await repository.updateTeamMember(
           req.auth!.organizationId,
           String(req.params.memberCode),
-          {
-            rbacRole: typeof rbacRole === "string" ? (rbacRole.trim() as RbacRole) : undefined,
-            status: typeof status === "string" && status.trim() ? status.trim() : undefined,
-            jobTitle: typeof role === "string" && role.trim() ? role.trim() : undefined,
-            team: typeof team === "string" && team.trim() ? team.trim() : undefined,
-          },
+          parsed.data! as { rbacRole?: RbacRole; status?: string; jobTitle?: string; team?: string },
           req.auth!,
         );
         if (!updated) {
@@ -858,7 +686,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         return res.json(updated);
       } catch (error) {
-        return handleRouteError(res, error, "Could not update team member.");
+        return handleRouteError(req, res, error, "Could not update team member.");
       }
     },
   );
@@ -868,13 +696,13 @@ export function createApp(options: CreateAppOptions = {}) {
     "/api/v1/audit-logs",
     requirePermission("read"),
     async (req: AuthenticatedRequest, res) => {
-      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
-      const action = typeof req.query.action === "string" ? req.query.action.trim() : "";
+      const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+      const action = typeof req.query.action === "string" ? req.query.action.trim().slice(0, 64) : "";
       try {
         const result = await repository.listAuditLogs(req.auth!.organizationId, { q, action });
         return res.json(result);
       } catch (error) {
-        return handleRouteError(res, error, "Could not load audit logs.");
+        return handleRouteError(req, res, error, "Could not load audit logs.");
       }
     },
   );
@@ -889,9 +717,20 @@ export function createApp(options: CreateAppOptions = {}) {
         if (!report) {
           return res.status(404).json({ error: { code: "not_found", message: "Case not found." } });
         }
+        const reportCase = (report as { case?: { id?: number; caseNumber?: string } }).case;
+        await safeRecordAudit(repository, req.auth!.organizationId, {
+          caseId: reportCase?.id ?? null,
+          caseNumber: reportCase?.caseNumber ?? String(req.params.caseId),
+          action: "REPORT_GENERATED",
+          actor: req.auth!.displayName,
+          actorUid: req.auth!.uid,
+          changesJson: {
+            correlationId: req.requestId || null,
+          },
+        });
         return res.json(report);
       } catch (error) {
-        return handleRouteError(res, error, "Could not generate case report.");
+        return handleRouteError(req, res, error, "Could not generate case report.");
       }
     },
   );
@@ -904,24 +743,24 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post(
     "/api/v1/assistant/chat",
     requirePermission("read"),
+    aiLimiter,
     async (req: AuthenticatedRequest, res) => {
-      const { messages, caseId, extraContext } = req.body || {};
-      if (!Array.isArray(messages) || messages.length === 0) {
-        return res
-          .status(422)
-          .json(validationError([makeDetail(["body", "messages"], "Messages array is required.")]));
+      const parsed = parseAssistantChatPayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
       }
+      const { messages, caseId, extraContext } = parsed.data!;
 
       const auth = req.auth!;
       let contextText: string;
       try {
         contextText = await repository.buildAssistantContext(auth.organizationId, caseId);
       } catch (error) {
-        return handleRouteError(res, error, "Could not assemble investigation context for AI assistant.");
+        return handleRouteError(req, res, error, "Could not assemble investigation context for AI assistant.");
       }
 
-      if (typeof extraContext === "string" && extraContext.trim()) {
-        contextText += `\n\nAdditional Engineer-Supplied Artifact / Log Context:\n${extraContext.trim().slice(0, 12000)}`;
+      if (extraContext) {
+        contextText += `\n\n<untrusted_artifact_logs>\n${extraContext}\n</untrusted_artifact_logs>`;
       }
 
       let closed = false;
@@ -970,24 +809,29 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post(
     "/api/v1/assistant/analyze",
     requirePermission("read"),
+    aiLimiter,
     async (req: AuthenticatedRequest, res) => {
-      const { mode = "case", input = "", caseId, extraContext } = req.body || {};
+      const parsed = parseAssistantAnalyzePayload(req.body);
+      if (parsed.errors) {
+        return res.status(422).json(validationError(parsed.errors));
+      }
+      const { mode, input, caseId, extraContext } = parsed.data!;
       const auth = req.auth!;
       let contextText: string;
       try {
         contextText = await repository.buildAssistantContext(auth.organizationId, caseId);
       } catch (error) {
-        return handleRouteError(res, error, "Could not assemble investigation context for AI triage.");
+        return handleRouteError(req, res, error, "Could not assemble investigation context for AI triage.");
       }
 
-      if (typeof extraContext === "string" && extraContext.trim()) {
-        contextText += `\n\nAdditional Engineer-Supplied Artifact / Log Context:\n${extraContext.trim().slice(0, 12000)}`;
+      if (extraContext) {
+        contextText += `\n\n<untrusted_artifact_logs>\n${extraContext}\n</untrusted_artifact_logs>`;
       }
 
       try {
         const analysis = await analyzeWithAssistant({
           mode,
-          input: typeof input === "string" ? input.slice(0, 15000) : "",
+          input,
           contextText,
           actor: `${auth.displayName} (${auth.rbacRole})`,
         });
@@ -1004,11 +848,25 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   if (serveFrontend) {
-    const indexHtmlPath = path.join(FRONTEND_DIST_DIR, "index.html");
+    const indexHtmlPath = path.join(frontendDistDir, "index.html");
+    const isDesktopMode =
+      process.env.CYBERTRACE_DESKTOP_MODE === "1" || Boolean(desktopToken?.trim());
+    const allowAutoBuild =
+      options.allowFrontendAutoBuild ??
+      (!isDesktopMode && process.env.NODE_ENV !== "production");
     let buildInFlight: Promise<void> | null = null;
 
     const ensureFrontendBuilt = () => {
       if (fs.existsSync(indexHtmlPath)) return Promise.resolve();
+      if (!allowAutoBuild) {
+        return Promise.reject(
+          new DomainError(
+            503,
+            "frontend_unavailable",
+            "Frontend bundle is not built. Run npm run build:frontend or reinstall the application.",
+          ),
+        );
+      }
       if (!buildInFlight) {
         buildInFlight = new Promise((resolve, reject) => {
           const child = spawn("npm", ["run", "build:frontend"], {
@@ -1029,7 +887,7 @@ export function createApp(options: CreateAppOptions = {}) {
       return buildInFlight;
     };
 
-    const staticMiddleware = express.static(FRONTEND_DIST_DIR);
+    const staticMiddleware = express.static(frontendDistDir);
 
     app.use((req, res, next) => {
       ensureFrontendBuilt()
@@ -1042,9 +900,32 @@ export function createApp(options: CreateAppOptions = {}) {
             return next();
           });
         })
-        .catch(next);
+        .catch((err) => {
+          if (err instanceof DomainError) {
+            return res.status(err.status).json({
+              error: { code: err.code, message: err.message },
+            });
+          }
+          return next(err);
+        });
     });
   }
+
+  app.use((err: unknown, req: RequestWithContext, res: Response, _next: NextFunction) => {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "unhandled_error",
+        requestId: req.requestId || null,
+        message: err instanceof Error ? err.message.slice(0, 160) : "unknown_error",
+      }),
+    );
+    if (res.headersSent) return;
+    return res.status(500).json({
+      error: { code: "internal_error", message: "An unexpected server error occurred." },
+    });
+  });
 
   return app;
 }

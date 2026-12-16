@@ -30,7 +30,7 @@ export default function LoginPage() {
           <dl className="auth-capabilities">
             <div>
               <dt>Isolated team workspaces</dt>
-              <dd>Every organization operates inside its own database-enforced tenant boundary with immutable audit attribution.</dd>
+              <dd>Every organization operates inside its own database-enforced tenant boundary with append-only audit attribution.</dd>
             </div>
             <div>
               <dt>Role-based governance</dt>
@@ -90,7 +90,7 @@ export default function LoginPage() {
           </button>
 
           <p className="auth-footnote">
-            All case updates, SHA-256 verifications, and custody transfers are cryptographically attributed to your verified account.
+            All case updates, SHA-256 verifications, and custody transfers are attributed to your verified account in the workspace audit trail.
           </p>
         </section>
       </div>

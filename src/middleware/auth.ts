@@ -1,12 +1,13 @@
 import type { NextFunction, Request, Response } from "express";
 
 import type { AuthenticatedPrincipal } from "../auth/rbac.ts";
-import type { CyberTraceRepository } from "../db/repository.ts";
+import { DomainError, type CyberTraceRepository } from "../db/repository.ts";
 import { adminAuth } from "../lib/firebase-admin.ts";
 
 export interface VerifiedTokenPayload {
   uid: string;
   email?: string;
+  emailVerified?: boolean;
   name?: string;
   picture?: string;
 }
@@ -15,6 +16,7 @@ export type TokenVerifier = (token: string) => Promise<VerifiedTokenPayload>;
 
 export interface AuthenticatedRequest extends Request {
   auth?: AuthenticatedPrincipal;
+  requestId?: string;
 }
 
 export const defaultTokenVerifier: TokenVerifier = async (token: string) => {
@@ -22,6 +24,7 @@ export const defaultTokenVerifier: TokenVerifier = async (token: string) => {
   return {
     uid: decoded.uid,
     email: decoded.email,
+    emailVerified: decoded.email_verified === true,
     name: decoded.name,
     picture: decoded.picture,
   };
@@ -43,11 +46,11 @@ export function createRequireAuth(
     }
 
     const token = authHeader.slice("Bearer ".length).trim();
-    if (!token) {
+    if (!token || token.length > 8192) {
       return res.status(401).json({
         error: {
           code: "unauthorized",
-          message: "Authentication token is empty.",
+          message: "Authentication token is invalid or empty.",
         },
       });
     }
@@ -56,11 +59,30 @@ export function createRequireAuth(
     try {
       decoded = await verifyToken(token);
     } catch (error) {
-      console.error("Failed to verify Firebase ID token:", error);
+      const reason = error instanceof Error ? error.message : "invalid_token";
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "warn",
+          event: "auth_token_rejected",
+          requestId: req.requestId || null,
+          path: req.path,
+          reason: reason.slice(0, 120),
+        }),
+      );
       return res.status(401).json({
         error: {
           code: "invalid_token",
           message: "Session expired or invalid. Please sign in again.",
+        },
+      });
+    }
+
+    if (!decoded || typeof decoded.uid !== "string" || !decoded.uid.trim()) {
+      return res.status(401).json({
+        error: {
+          code: "invalid_token",
+          message: "Verified token did not include a valid user identifier.",
         },
       });
     }
@@ -72,13 +94,30 @@ export function createRequireAuth(
       const principal = await repository.syncAuthenticatedUser({
         uid: decoded.uid,
         email,
+        emailVerified: decoded.emailVerified,
         displayName,
         photoUrl: decoded.picture || null,
       });
       req.auth = principal;
       return next();
     } catch (error) {
-      console.error("Failed to hydrate authenticated user profile:", error);
+      if (error instanceof DomainError) {
+        return res.status(error.status).json({
+          error: {
+            code: error.code,
+            message: error.message,
+          },
+        });
+      }
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "auth_profile_hydration_failed",
+          requestId: req.requestId || null,
+          reason: error instanceof Error ? error.message.slice(0, 120) : "unknown_error",
+        }),
+      );
       return res.status(503).json({
         error: {
           code: "service_unavailable",
