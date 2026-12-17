@@ -84,7 +84,7 @@ export function buildApplicationMenu(handlers: AppMenuHandlers): Menu {
       submenu: [
         {
           label: "Desktop Diagnostics & Settings",
-          click: () => handlers.onNavigateRoute("/team"),
+          click: () => handlers.onNavigateRoute("/settings"),
         },
         {
           label: "Restart Local Backend Service",

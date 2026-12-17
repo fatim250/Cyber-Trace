@@ -6,18 +6,33 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: "Publish GitHub Release after Windows & Linux builds succeed (false = build artifacts only)"
+        required: true
+        type: boolean
+        default: false
       release_version:
-        description: "Release version label for workflow summary (matches package.json version)"
+        description: "Explicit version to publish (must match package.json version, e.g. 1.0.0)"
         required: false
-        default: "1.0.0"
+        type: string
+        default: ""
+      confirm_publish:
+        description: "Type PUBLISH to confirm public GitHub Release creation (ignored unless publish_release is checked)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
-    name: Typecheck, Lint, Build & Automated Tests
+    name: Verify Version, Typecheck, Lint, Tests & Build
     runs-on: ubuntu-latest
+    outputs:
+      package_version: ${{ steps.version.outputs.package_version }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,6 +41,43 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Validate release metadata & package.json version
+        id: version
+        shell: bash
+        run: |
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          echo "package_version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
+
+          SHOULD_PUBLISH="false"
+          RELEASE_TAG="v${PACKAGE_VERSION}"
+
+          if [ "${{ github.event_name }}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION}" != "${PACKAGE_VERSION}" ]; then
+              echo "::error::Git tag ${GITHUB_REF_NAME} (${TAG_VERSION}) does not match package.json version (${PACKAGE_VERSION})."
+              exit 1
+            fi
+            SHOULD_PUBLISH="true"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish_release }}" = "true" ]; then
+            INPUT_VER="$(printf '%s' '${{ inputs.release_version }}' | sed 's/^v//')"
+            CONFIRM="$(printf '%s' '${{ inputs.confirm_publish }}')"
+            if [ -z "${INPUT_VER}" ] || [ "${INPUT_VER}" != "${PACKAGE_VERSION}" ]; then
+              echo "::error::Manual release publishing requires release_version (${INPUT_VER:-empty}) to exactly match package.json version (${PACKAGE_VERSION})."
+              exit 1
+            fi
+            if [ "${CONFIRM}" != "PUBLISH" ]; then
+              echo "::error::Manual release publishing requires confirm_publish=PUBLISH to prevent accidental releases."
+              exit 1
+            fi
+            SHOULD_PUBLISH="true"
+            RELEASE_TAG="v${PACKAGE_VERSION}"
+          fi
+
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Verified version=${PACKAGE_VERSION}, should_publish=${SHOULD_PUBLISH}, release_tag=${RELEASE_TAG}"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -96,11 +148,12 @@ jobs:
       - name: Build CyberTrace Linux packages (AppImage & deb)
         run: npm run dist:linux
 
-      - name: Verify Linux installer outputs
+      - name: Verify Linux installer filenames match package version
         run: |
+          VER="${{ needs.verify.outputs.package_version }}"
           ls -lh release/
-          test -f release/CyberTrace-*.AppImage
-          test -f release/CyberTrace-*.deb
+          test -f "release/CyberTrace-${VER}.AppImage"
+          test -f "release/CyberTrace-${VER}.deb"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -108,8 +161,8 @@ jobs:
           name: cybertrace-linux-packages
           if-no-files-found: error
           path: |
-            release/*.AppImage
-            release/*.deb
+            release/CyberTrace-*.AppImage
+            release/CyberTrace-*.deb
 
   build-windows:
     name: Package Windows (NSIS Setup .exe)
@@ -148,12 +201,13 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npm run dist:win
 
-      - name: Verify Windows installer output
+      - name: Verify Windows installer filename matches package version
         shell: pwsh
         run: |
+          $ver = "${{ needs.verify.outputs.package_version }}"
           Get-ChildItem release\
-          $exe = Get-ChildItem release\CyberTrace-Setup-*.exe
-          if (-not $exe) { throw "Missing Windows NSIS installer CyberTrace-Setup-*.exe" }
+          $expected = "release\CyberTrace-Setup-$ver.exe"
+          if (-not (Test-Path $expected)) { throw "Missing expected Windows NSIS installer: $expected" }
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
@@ -164,29 +218,32 @@ jobs:
 
   publish-release:
     name: Checksums & GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [verify, build-linux, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
 
-      - name: Assemble release bundle & SHA-256 checksums
+      - name: Assemble release bundle, verify completeness & generate SHA256SUMS.txt
         run: |
+          VER="${{ needs.verify.outputs.package_version }}"
           mkdir -p final-release
           cp dist-artifacts/cybertrace-linux-packages/* final-release/
           cp dist-artifacts/cybertrace-windows-installer/* final-release/
-          (cd final-release && sha256sum * > SHA256SUMS.txt)
+          test -f "final-release/CyberTrace-Setup-${VER}.exe"
+          test -f "final-release/CyberTrace-${VER}.AppImage"
+          test -f "final-release/CyberTrace-${VER}.deb"
+          (cd final-release && sha256sum "CyberTrace-Setup-${VER}.exe" "CyberTrace-${VER}.AppImage" "CyberTrace-${VER}.deb" > SHA256SUMS.txt)
           ls -lh final-release/
           cat final-release/SHA256SUMS.txt
 
       - name: Generate Release Notes
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.release_version }}"
-          fi
+          VERSION="${{ needs.verify.outputs.package_version }}"
           sed -e 's/^          //' -e "s/__VERSION__/${VERSION}/g" <<'EOF' > RELEASE_NOTES.md
           # CyberTrace Desktop v__VERSION__
 
@@ -248,11 +305,13 @@ jobs:
             final-release/*
             RELEASE_NOTES.md
 
-      - name: Publish GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (tag push or confirmed manual release)
+        if: needs.verify.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: CyberTrace Desktop ${{ github.ref_name }}
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: CyberTrace Desktop ${{ needs.verify.outputs.release_tag }}
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: false
