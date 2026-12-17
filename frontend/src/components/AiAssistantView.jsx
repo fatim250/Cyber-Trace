@@ -13,6 +13,17 @@ import {
   streamAssistantChat,
 } from "../services/workspaceApi.js";
 
+export const TRIAGE_WORKFLOW_OPTIONS = [
+  { id: "case", label: "Case Triage", placeholder: "Optional focus (e.g., evaluate initial access scope or containment priority)..." },
+  { id: "evidence", label: "Evidence Audit", placeholder: "Optional focus (e.g., verify SHA-256 gaps or custody handoff notes)..." },
+  { id: "timeline", label: "Timeline Review", placeholder: "Optional focus (e.g., inspect timeline ordering or unreviewed events)..." },
+  { id: "ioc", label: "IOC Correlation", placeholder: "Optional focus or extra IOCs to correlate across active cases..." },
+  { id: "finding", label: "Draft Finding", placeholder: "Describe observed behavior to synthesize an analytical finding..." },
+  { id: "next_steps", label: "Next Steps", placeholder: "Specify team constraints or focus host for containment planning..." },
+  { id: "report", label: "Report Draft", placeholder: "Optional audience or handoff emphasis for the executive report section..." },
+  { id: "logs", label: "Raw Log Triage", placeholder: "Paste JSONL, syslog, nginx access log, PowerShell command line, or alert JSON..." },
+];
+
 export const QUICK_PROMPTS = [
   {
     label: "Triage & next steps",
@@ -213,6 +224,8 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
     setTriageInput,
     triageResult,
     setTriageResult,
+    triageMeta,
+    setTriageMeta,
   } = useAssistant();
 
   const [cases, setCases] = useState([]);
@@ -220,6 +233,7 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState("");
+  const [lastPromptRetry, setLastPromptRetry] = useState("");
   const [copiedId, setCopiedId] = useState("");
   const [savedId, setSavedId] = useState("");
   const [showContextEditor, setShowContextEditor] = useState(false);
@@ -294,6 +308,7 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
       ]);
       if (!promptText) setInput("");
       setError("");
+      setLastPromptRetry(text);
       setStreaming(true);
 
       const controller = new AbortController();
@@ -305,12 +320,18 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
           caseId: effectiveCaseId || undefined,
           extraContext: effectiveExtra || undefined,
           signal: controller.signal,
+          onMeta: (meta) => {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, meta } : m)),
+            );
+          },
           onChunk: (chunk) => {
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + chunk } : m)),
             );
           },
         });
+        setLastPromptRetry("");
         setAiStatus((prev) => ({ ...prev, configured: true }));
       } catch (cause) {
         if (!controller.signal.aborted) {
@@ -379,7 +400,7 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
   };
 
   const runStructuredTriage = async (event) => {
-    event.preventDefault();
+    event?.preventDefault?.();
     if (triageLoading) return;
     setTriageLoading(true);
     setError("");
@@ -392,6 +413,7 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
         extraContext: extraContext || undefined,
       });
       setTriageResult(res.analysis);
+      setTriageMeta(res.meta || null);
       setAiStatus((prev) => ({ ...prev, configured: true }));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Structured analysis failed.");
@@ -406,6 +428,8 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
       `Severity: ${result.severityAssessment}`,
       ``,
       `Summary: ${result.summary}`,
+      result.confirmedFacts?.length ? `\nConfirmed Facts:\n- ${result.confirmedFacts.join("\n- ")}` : "",
+      result.gapsAndAssumptions?.length ? `\nGaps & Assumptions:\n- ${result.gapsAndAssumptions.join("\n- ")}` : "",
       result.suspectedTechniques?.length ? `\nTechniques:\n- ${result.suspectedTechniques.join("\n- ")}` : "",
       result.extractedIocs?.length
         ? `\nExtracted IOCs:\n- ${result.extractedIocs.map((i) => `[${i.type}] ${i.value} (${i.context})`).join("\n- ")}`
@@ -576,6 +600,15 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
             <strong>Assistant unavailable</strong>
             <p>{error}</p>
           </div>
+          {activeTab === "chat" && lastPromptRetry && !streaming && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => sendMessage(lastPromptRetry)}
+            >
+              <Icon name="refresh" size={14} /> Retry
+            </button>
+          )}
         </div>
       )}
 
@@ -592,6 +625,14 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
                     <strong>{msg.role === "user" ? activeAnalyst : "CyberTrace AI"}</strong>
                     {msg.timestamp && (
                       <time className="tabular-nums">{formatMessageTime(msg.timestamp)}</time>
+                    )}
+                    {msg.meta?.model && (
+                      <span className={`ai-run-model${msg.meta.fallbackUsed ? " is-fallback" : ""}`}>
+                        {msg.meta.fallbackUsed
+                          ? `Fallback: ${msg.meta.model}`
+                          : msg.meta.model}
+                        {msg.meta.latencyMs ? ` · ${msg.meta.latencyMs} ms` : ""}
+                      </span>
                     )}
                   </div>
                   {msg.role === "assistant" && msg.id !== "welcome" && msg.content && (
@@ -617,6 +658,11 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
                     </div>
                   )}
                 </div>
+                {msg.meta?.fallbackUsed && msg.meta?.fallbackReason && (
+                  <p className="ai-fallback-note">
+                    Primary model ({msg.meta.primaryModel}) fell back to {msg.meta.model}: {msg.meta.fallbackReason}
+                  </p>
+                )}
                 <AssistantMessageBody
                   content={msg.content}
                   isStreamingEmpty={!msg.content && streaming && msg.role === "assistant"}
@@ -720,32 +766,31 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
       ) : (
         <div className="ai-triage-pane">
           <form className="ai-triage-form" onSubmit={runStructuredTriage}>
-            <div className="ai-triage-mode-row">
-              <button
-                type="button"
-                className={triageMode === "case" ? "is-active" : ""}
-                onClick={() => setTriageMode("case")}
-              >
-                Case & Workspace Triage
-              </button>
-              <button
-                type="button"
-                className={triageMode === "logs" ? "is-active" : ""}
-                onClick={() => setTriageMode("logs")}
-              >
-                Raw Log & IOC Triage
-              </button>
+            <div className="ai-triage-workflow-grid" role="group" aria-label="DFIR triage workflow">
+              {TRIAGE_WORKFLOW_OPTIONS.map((wf) => (
+                <button
+                  key={wf.id}
+                  type="button"
+                  className={triageMode === wf.id ? "is-active" : ""}
+                  onClick={() => setTriageMode(wf.id)}
+                >
+                  {wf.label}
+                </button>
+              ))}
             </div>
             <label>
-              <span>{triageMode === "logs" ? "Paste raw logs or telemetry excerpt" : "Focus notes (optional)"}</span>
+              <span>
+                {triageMode === "logs"
+                  ? "Paste raw logs or telemetry excerpt"
+                  : "Investigation focus or artifact notes (optional)"}
+              </span>
               <textarea
                 value={triageInput}
                 onChange={(e) => setTriageInput(e.target.value)}
                 rows={triageMode === "logs" ? 9 : 5}
                 placeholder={
-                  triageMode === "logs"
-                    ? "Paste JSONL, syslog, nginx access log, PowerShell command line, or alert JSON..."
-                    : "Optional focus (e.g., check privilege escalation risk or containment readiness)..."
+                  TRIAGE_WORKFLOW_OPTIONS.find((w) => w.id === triageMode)?.placeholder ||
+                  "Optional focus notes..."
                 }
                 required={triageMode === "logs"}
               />
@@ -783,6 +828,22 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
                 </button>
               </div>
 
+              {triageMeta && (
+                <div className="ai-triage-meta-strip">
+                  <span className={`ai-run-model${triageMeta.fallbackUsed ? " is-fallback" : ""}`}>
+                    {triageMeta.fallbackUsed
+                      ? `Fallback model: ${triageMeta.model}`
+                      : `Model: ${triageMeta.model}`}
+                  </span>
+                  {triageMeta.latencyMs ? (
+                    <span className="tabular-nums">{triageMeta.latencyMs} ms</span>
+                  ) : null}
+                  {triageMeta.fallbackUsed && triageMeta.fallbackReason ? (
+                    <span>Primary ({triageMeta.primaryModel}) unavailable: {triageMeta.fallbackReason}</span>
+                  ) : null}
+                </div>
+              )}
+
               <div className="ai-triage-block">
                 <span className="ai-triage-label">Severity assessment</span>
                 <strong>{triageResult.severityAssessment}</strong>
@@ -791,6 +852,26 @@ export default function AiAssistantView({ variant = "drawer", active = true, onO
                 <span className="ai-triage-label">Technical summary</span>
                 <p>{triageResult.summary}</p>
               </div>
+              {triageResult.confirmedFacts?.length > 0 && (
+                <div className="ai-triage-block">
+                  <span className="ai-triage-label">Confirmed facts (observed records)</span>
+                  <ul>
+                    {triageResult.confirmedFacts.map((fact, idx) => (
+                      <li key={idx}>{fact}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {triageResult.gapsAndAssumptions?.length > 0 && (
+                <div className="ai-triage-block">
+                  <span className="ai-triage-label">Gaps & analytical caveats</span>
+                  <ul>
+                    {triageResult.gapsAndAssumptions.map((gap, idx) => (
+                      <li key={idx}>{gap}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {triageResult.suspectedTechniques?.length > 0 && (
                 <div className="ai-triage-block">
                   <span className="ai-triage-label">Observed techniques & patterns</span>

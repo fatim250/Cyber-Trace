@@ -19,6 +19,71 @@ export interface DesktopRuntimeInfo {
   logsPath: string;
 }
 
+export interface DesktopDatabaseConfigInput {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password?: string;
+  ssl: boolean;
+  sslRejectUnauthorized: boolean;
+}
+
+export interface DesktopAiPreferencesInput {
+  primaryModel: string;
+  fallbackModel: string;
+  timeoutMs: number;
+}
+
+export interface DesktopDbProbeResponse {
+  ok: boolean;
+  latencyMs: number;
+  database: string;
+  serverVersion: string | null;
+  schemaReady: boolean;
+  tablesFound: string[];
+  missingTables: string[];
+  errorCode?: string;
+  message: string;
+}
+
+export interface DesktopOnboardingState {
+  needsOnboarding: boolean;
+  onboardingCompleted: boolean;
+  onboardingCompletedAt: string | null;
+  hasStoredDbPassword: boolean;
+  database: {
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    ssl: boolean;
+    sslRejectUnauthorized: boolean;
+  };
+  aiPreferences: DesktopAiPreferencesInput;
+  systemChecks: {
+    platform: NodeJS.Platform;
+    arch: string;
+    nodeVersion: string;
+    electronVersion: string;
+    userDataWritable: boolean;
+    safeStorageAvailable: boolean;
+    frontendBundleReady: boolean;
+  };
+  firebaseStatus: {
+    configured: boolean;
+    projectId: string | null;
+    authDomain: string | null;
+  };
+  aiReadiness: {
+    envConfigured: boolean;
+    primaryModel: string;
+    fallbackModel: string;
+    timeoutMs: number;
+  };
+  backendStatus: DesktopStatusPayload;
+}
+
 const cybertraceDesktopApi = Object.freeze({
   isDesktop: true,
   platform: process.platform,
@@ -35,8 +100,32 @@ const cybertraceDesktopApi = Object.freeze({
   openExternal(url: string): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke("cybertrace:open-external", url);
   },
-  restartBackend(): Promise<{ ok: boolean; error?: string }> {
+  restartBackend(): Promise<{ ok: boolean; port?: number; databaseReady?: boolean; error?: string }> {
     return ipcRenderer.invoke("cybertrace:restart-backend");
+  },
+  getOnboardingState(): Promise<DesktopOnboardingState> {
+    return ipcRenderer.invoke("cybertrace:get-onboarding-state");
+  },
+  testDbConnection(config: DesktopDatabaseConfigInput): Promise<DesktopDbProbeResponse> {
+    return ipcRenderer.invoke("cybertrace:test-db-connection", config);
+  },
+  saveDbConfig(
+    config: DesktopDatabaseConfigInput,
+    options?: { restart?: boolean },
+  ): Promise<{ ok: boolean; databaseReady?: boolean; error?: string }> {
+    return ipcRenderer.invoke("cybertrace:save-db-config", config, options);
+  },
+  saveAiPreferences(
+    prefs: DesktopAiPreferencesInput,
+    options?: { restart?: boolean },
+  ): Promise<{ ok: boolean; aiPreferences?: DesktopAiPreferencesInput; error?: string }> {
+    return ipcRenderer.invoke("cybertrace:save-ai-preferences", prefs, options);
+  },
+  completeOnboarding(): Promise<{ ok: boolean; onboardingCompletedAt?: string | null }> {
+    return ipcRenderer.invoke("cybertrace:complete-onboarding");
+  },
+  reopenOnboarding(): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("cybertrace:reopen-onboarding");
   },
   onStatusChange(listener: (payload: DesktopStatusPayload) => void): () => void {
     if (typeof listener !== "function") {

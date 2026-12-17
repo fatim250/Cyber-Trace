@@ -1,3 +1,4 @@
+import { apiRequest, resolveApiUrl } from "./apiClient.js";
 import { buildAuthHeaders } from "./authToken.js";
 
 const PREFS_STORAGE_KEY = "cybertrace.workspacePrefs";
@@ -18,36 +19,6 @@ export function saveWorkspacePrefs(prefs) {
   } catch {
     // Ignore storage errors
   }
-}
-
-async function apiRequest(url, options = {}) {
-  const headers = await buildAuthHeaders({
-    ...(options.body ? { "Content-Type": "application/json" } : {}),
-    ...options.headers,
-  });
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
-
-  if (response.status === 204) return null;
-
-  const text = await response.text();
-  let payload = null;
-  if (text) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      if (response.ok) throw new Error("Unsupported server response format.");
-    }
-  }
-
-  if (!response.ok) {
-    const msg = payload?.error?.message || payload?.detail || `Request failed (HTTP ${response.status}).`;
-    throw new Error(msg);
-  }
-
-  return payload;
 }
 
 export async function computeFileSha256(file) {
@@ -141,7 +112,7 @@ export async function exportIocs({ format = "stix", caseNumber = "" } = {}) {
   const params = new URLSearchParams({ format });
   if (caseNumber) params.set("caseNumber", caseNumber);
   const headers = await buildAuthHeaders();
-  const response = await fetch(`/api/v1/iocs/export?${params.toString()}`, { headers });
+  const response = await fetch(resolveApiUrl(`/api/v1/iocs/export?${params.toString()}`), { headers });
   if (!response.ok) {
     let message = `IOC export failed (HTTP ${response.status}).`;
     try {
@@ -192,12 +163,19 @@ export const getAuditLogs = ({ query = "", action = "", signal } = {}) => {
 export const getCaseReport = (caseId, { signal } = {}) =>
   apiRequest(`/api/v1/reports/${encodeURIComponent(caseId)}`, { signal });
 
-export async function streamAssistantChat({ messages, caseId, extraContext, onChunk, signal }) {
+export async function streamAssistantChat({
+  messages,
+  caseId,
+  extraContext,
+  onChunk,
+  onMeta,
+  signal,
+}) {
   const headers = await buildAuthHeaders({
     "Content-Type": "application/json",
     Accept: "text/event-stream",
   });
-  const response = await fetch("/api/v1/assistant/chat", {
+  const response = await fetch(resolveApiUrl("/api/v1/assistant/chat"), {
     method: "POST",
     headers,
     body: JSON.stringify({ messages, caseId, extraContext }),
@@ -218,6 +196,7 @@ export async function streamAssistantChat({ messages, caseId, extraContext, onCh
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let finalMeta = null;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -231,13 +210,22 @@ export async function streamAssistantChat({ messages, caseId, extraContext, onCh
       if (!dataLine) continue;
       const parsed = JSON.parse(dataLine.slice(6));
       if (parsed.error) throw new Error(parsed.error);
-      if (parsed.text) onChunk(parsed.text);
+      if (parsed.meta) {
+        finalMeta = parsed.meta;
+        onMeta?.(parsed.meta);
+      }
+      if (parsed.text) onChunk?.(parsed.text);
     }
   }
+
+  return finalMeta;
 }
 
 export const getAssistantStatus = ({ signal } = {}) =>
   apiRequest("/api/v1/assistant/status", { signal });
+
+export const testAssistantConnection = ({ signal } = {}) =>
+  apiRequest("/api/v1/assistant/test", { method: "POST", signal });
 
 export function notifyWorkspaceUpdated() {
   window.dispatchEvent(new CustomEvent("cybertrace:workspace-updated"));

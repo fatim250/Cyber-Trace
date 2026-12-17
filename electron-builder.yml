@@ -1,0 +1,68 @@
+appId: com.cybertrace.desktop
+productName: CyberTrace
+copyright: Copyright © 2026 CyberTrace Security
+asar: false
+compression: normal
+
+directories:
+  output: release
+  buildResources: desktop/assets
+
+files:
+  - dist-desktop/**/*
+  - dist-server/**/*
+  - frontend/dist/**/*
+  - drizzle/**/*
+  - desktop/loading.html
+  - desktop/assets/**/*
+  - package.json
+  - "!node_modules/.cache"
+  - "!**/node_modules/*/{CHANGELOG.md,README.md,readme.md,*.md,test,__tests__,tests}"
+
+extraResources:
+  - from: firebase-applet-config.json
+    to: firebase-applet-config.json
+  - from: desktop/assets
+    to: desktop/assets
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: desktop/assets/icon.ico
+  artifactName: CyberTrace-Setup-${version}.${ext}
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CyberTrace
+
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  icon: desktop/assets/icons
+  category: Utility;Security;
+  executableName: cybertrace
+  artifactName: CyberTrace-${version}.${ext}
+  maintainer: CyberTrace Engineering <support@cybertrace.local>
+  synopsis: CyberTrace Digital Forensics & Incident Response Platform
+  description: >-
+    Enterprise digital forensics and cyber investigation desktop application with
+    PostgreSQL storage, Firebase authentication, RBAC, SHA-256 chain of custody,
+    STIX/MISP exports, and AI investigation copilot.
+
+deb:
+  compression: gz
+
+npmRebuild: false

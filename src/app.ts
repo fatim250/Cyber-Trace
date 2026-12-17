@@ -9,6 +9,7 @@ import {
   formatGeminiError,
   getAssistantStatus,
   streamAssistantChat,
+  testAssistantConnection,
 } from "../server/assistant.js";
 import {
   listRolePermissions,
@@ -131,6 +132,7 @@ export interface CreateAppOptions {
   aiRateLimitMax?: number;
   rateLimitWindowMs?: number;
   enableRequestLogs?: boolean;
+  assistantClientFactory?: unknown;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -741,6 +743,18 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.post(
+    "/api/v1/assistant/test",
+    requirePermission("read"),
+    aiLimiter,
+    async (_req, res) => {
+      const probe = await testAssistantConnection({
+        clientFactory: options.assistantClientFactory as never,
+      });
+      return res.json(probe);
+    },
+  );
+
+  app.post(
     "/api/v1/assistant/chat",
     requirePermission("read"),
     aiLimiter,
@@ -764,42 +778,113 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       let closed = false;
+      const abortController = new AbortController();
       res.on("close", () => {
         if (!res.writableEnded) {
           closed = true;
+          abortController.abort();
         }
       });
 
+      let chatSession: Awaited<ReturnType<typeof streamAssistantChat>> | null = null;
       try {
-        const stream = await streamAssistantChat({
+        chatSession = await streamAssistantChat({
           messages,
           contextText,
           actor: `${auth.displayName} (${auth.rbacRole})`,
+          abortSignal: abortController.signal,
+          clientFactory: options.assistantClientFactory as never,
         });
         if (closed) return;
+
+        const {
+          stream,
+          model,
+          primaryModel,
+          fallbackUsed,
+          fallbackReason,
+          recordCompletion,
+        } = chatSession;
+
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.flushHeaders?.();
 
-        for await (const chunk of stream) {
+        res.write(
+          `data: ${JSON.stringify({
+            meta: { model, primaryModel, fallbackUsed, fallbackReason },
+          })}\n\n`,
+        );
+
+        let usageSummary: { inputTokens: number; outputTokens: number; totalTokens: number } | null = null;
+
+        for await (const rawEvent of stream as AsyncIterable<Record<string, unknown>>) {
           if (closed) break;
-          const text = chunk?.text;
+          const event = rawEvent as {
+            event_type?: string;
+            delta?: { type?: string; text?: string };
+            text?: string;
+            interaction?: {
+              usage?: {
+                total_input_tokens?: number;
+                total_output_tokens?: number;
+                input_tokens?: number;
+                output_tokens?: number;
+                total_tokens?: number;
+              };
+            };
+          };
+
+          const text =
+            event?.event_type === "step.delta" && event?.delta?.type === "text"
+              ? event.delta.text
+              : typeof event?.text === "string"
+                ? event.text
+                : "";
+
           if (text) {
             res.write(`data: ${JSON.stringify({ text })}\n\n`);
           }
+
+          if (event?.event_type === "interaction.completed" && event.interaction?.usage) {
+            const u = event.interaction.usage;
+            const inputTokens = Number(u.total_input_tokens ?? u.input_tokens) || 0;
+            const outputTokens = Number(u.total_output_tokens ?? u.output_tokens) || 0;
+            const totalTokens = Number(u.total_tokens) || inputTokens + outputTokens;
+            usageSummary = { inputTokens, outputTokens, totalTokens };
+          }
         }
+
         if (!closed) {
-          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          const completionStats = recordCompletion(usageSummary as never);
+          res.write(
+            `data: ${JSON.stringify({
+              done: true,
+              meta: {
+                model,
+                primaryModel,
+                fallbackUsed,
+                fallbackReason,
+                latencyMs: completionStats.latencyMs,
+                usage: completionStats.usage,
+              },
+            })}\n\n`,
+          );
           res.end();
         }
       } catch (error) {
+        if (chatSession?.recordStreamError) {
+          chatSession.recordStreamError(error);
+        }
         const formatted = formatGeminiError(error);
         if (!res.headersSent) {
-          return res.status(formatted.status).json({ error: { code: formatted.code, message: formatted.message } });
+          return res
+            .status(formatted.status)
+            .json({ error: { code: formatted.code, message: formatted.message } });
         }
         if (!closed) {
-          res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+          res.write(`data: ${JSON.stringify({ error: formatted.message, code: formatted.code })}\n\n`);
           res.end();
         }
       }
@@ -829,16 +914,19 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       try {
-        const analysis = await analyzeWithAssistant({
+        const { analysis, meta } = await analyzeWithAssistant({
           mode,
           input,
           contextText,
           actor: `${auth.displayName} (${auth.rbacRole})`,
+          clientFactory: options.assistantClientFactory as never,
         });
-        return res.json({ analysis });
+        return res.json({ analysis, meta });
       } catch (error) {
         const formatted = formatGeminiError(error);
-        return res.status(formatted.status).json({ error: { code: formatted.code, message: formatted.message } });
+        return res
+          .status(formatted.status)
+          .json({ error: { code: formatted.code, message: formatted.message } });
       }
     },
   );

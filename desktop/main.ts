@@ -7,6 +7,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  safeStorage,
   screen,
   session,
   shell,
@@ -15,7 +16,13 @@ import {
 } from "electron";
 
 import { buildApplicationMenu } from "./menu.js";
-import type { DesktopRuntimeInfo, DesktopStatusPayload } from "./preload.cjs";
+import type {
+  DesktopAiPreferencesInput,
+  DesktopDatabaseConfigInput,
+  DesktopOnboardingState,
+  DesktopRuntimeInfo,
+  DesktopStatusPayload,
+} from "./preload.cjs";
 import {
   buildDesktopCspHeader,
   isAllowedIpcSenderUrl,
@@ -24,6 +31,9 @@ import {
   redactUrlQuery,
   sanitizeExternalUrl,
 } from "./security.js";
+import { BackendManager } from "./services/backendManager.js";
+import { DesktopConfigStore, type DesktopDatabaseConfig } from "./services/configStore.js";
+import { probePostgresConnection } from "./services/dbProbe.js";
 import { loadWindowState, saveWindowState } from "./windowState.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -47,6 +57,7 @@ function resolveDesktopAsset(...parts: string[]): string | undefined {
   const rootDir = resolveAppRootDir();
   const candidates = [
     path.join(rootDir, "desktop", "assets", ...parts),
+    path.join(process.resourcesPath || rootDir, "desktop", "assets", ...parts),
     path.join(__dirname, "assets", ...parts),
   ];
   for (const candidate of candidates) {
@@ -57,7 +68,11 @@ function resolveDesktopAsset(...parts: string[]): string | undefined {
   return undefined;
 }
 
-function loadFirebaseAuthDomain(rootDir: string): string {
+function loadFirebaseConfigSummary(rootDir: string): {
+  configured: boolean;
+  projectId: string | null;
+  authDomain: string | null;
+} {
   const candidates = [
     process.env.CYBERTRACE_FIREBASE_CONFIG?.trim(),
     path.join(rootDir, "firebase-applet-config.json"),
@@ -67,16 +82,34 @@ function loadFirebaseAuthDomain(rootDir: string): string {
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) {
-        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as { authDomain?: string };
-        if (parsed?.authDomain) {
-          return parsed.authDomain.trim();
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as {
+          projectId?: string;
+          authDomain?: string;
+          apiKey?: string;
+        };
+        if (parsed?.projectId && parsed?.authDomain && parsed?.apiKey) {
+          return {
+            configured: true,
+            projectId: parsed.projectId.trim(),
+            authDomain: parsed.authDomain.trim(),
+          };
         }
       }
     } catch {
-      // Ignore malformed candidate and fall through
+      // Ignore malformed candidate and continue
     }
   }
-  return "";
+
+  return { configured: false, projectId: null, authDomain: null };
+}
+
+function hasEnvAiApiKey(): boolean {
+  return Boolean(
+    process.env.GEMINI_API_KEY?.trim() ||
+      process.env.AI_assistan?.trim() ||
+      process.env.AI_ASSISTANT?.trim() ||
+      process.env.AI_ASSISTANT_API_KEY?.trim(),
+  );
 }
 
 // Keep "localhost" bound deterministically to 127.0.0.1 for Firebase Authorized Domains
@@ -93,7 +126,8 @@ if (!gotSingleInstanceLock) {
 
 const appRootDir = resolveAppRootDir();
 const isDev = process.env.CYBERTRACE_DESKTOP_DEV === "1" || !app.isPackaged;
-const firebaseAuthDomain = loadFirebaseAuthDomain(appRootDir);
+const firebaseSummary = loadFirebaseConfigSummary(appRootDir);
+const firebaseAuthDomain = firebaseSummary.authDomain || "";
 const loadingHtmlPath = fs.existsSync(path.join(appRootDir, "desktop", "loading.html"))
   ? path.join(appRootDir, "desktop", "loading.html")
   : path.join(__dirname, "loading.html");
@@ -102,6 +136,8 @@ const loadingFileUrl = pathToFileURL(loadingHtmlPath).toString();
 let mainWindow: BrowserWindow | null = null;
 let activeBackendPort: number | null = null;
 let isQuitting = false;
+let configStore: DesktopConfigStore | null = null;
+let backendManager: BackendManager | null = null;
 
 let currentStatus: DesktopStatusPayload = {
   phase: "starting",
@@ -120,6 +156,35 @@ function getWindowStatePath(): string {
   return path.join(app.getPath("userData"), "window-state.json");
 }
 
+function getConfigStore(): DesktopConfigStore {
+  if (!configStore) {
+    configStore = new DesktopConfigStore({
+      userDataDir: app.getPath("userData"),
+      safeStorage,
+    });
+  }
+  return configStore;
+}
+
+function getBackendManager(): BackendManager {
+  if (!backendManager) {
+    backendManager = new BackendManager({
+      appRootDir,
+      logsDir: getLogsDirectory(),
+      configStore: getConfigStore(),
+      isPackaged: app.isPackaged,
+      onStatusChange: (next) => {
+        activeBackendPort = next.backendPort ?? activeBackendPort;
+        if (next.phase === "stopped" || next.phase === "error") {
+          activeBackendPort = null;
+        }
+        broadcastStatus(next);
+      },
+    });
+  }
+  return backendManager;
+}
+
 function broadcastStatus(next: DesktopStatusPayload) {
   currentStatus = next;
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -131,6 +196,37 @@ function assertTrustedIpcSender(event: IpcMainInvokeEvent): void {
   const senderUrl = event.senderFrame?.url || event.sender.getURL();
   if (!isAllowedIpcSenderUrl(senderUrl, activeBackendPort, loadingFileUrl)) {
     throw new Error(`Untrusted IPC sender rejected: ${redactUrlQuery(senderUrl)}`);
+  }
+}
+
+function sanitizeDbInput(raw: unknown, fallback: DesktopDatabaseConfig): DesktopDatabaseConfig & { password?: string } {
+  const input = (raw && typeof raw === "object" ? raw : {}) as Partial<DesktopDatabaseConfigInput>;
+  const port = Number(input.port);
+  return {
+    host: typeof input.host === "string" && input.host.trim() ? input.host.trim().slice(0, 255) : fallback.host,
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback.port,
+    database:
+      typeof input.database === "string" && input.database.trim()
+        ? input.database.trim().slice(0, 128)
+        : fallback.database,
+    user: typeof input.user === "string" && input.user.trim() ? input.user.trim().slice(0, 128) : fallback.user,
+    ssl: typeof input.ssl === "boolean" ? input.ssl : fallback.ssl,
+    sslRejectUnauthorized:
+      typeof input.sslRejectUnauthorized === "boolean"
+        ? input.sslRejectUnauthorized
+        : fallback.sslRejectUnauthorized,
+    password: typeof input.password === "string" ? input.password : undefined,
+  };
+}
+
+function checkUserDataWritable(): boolean {
+  try {
+    const dir = app.getPath("userData");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -178,6 +274,20 @@ function configureSessionSecurity() {
       (permission === "fullscreen" || permission === "clipboard-sanitized-write") &&
       isLoopbackOrigin(url, activeBackendPort);
     callback(allowed);
+  });
+
+  defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    const manager = backendManager;
+    if (manager && activeBackendPort && isLoopbackOrigin(details.url, activeBackendPort)) {
+      const parsed = new URL(details.url);
+      if (parsed.pathname.startsWith("/api/") || parsed.pathname === "/health/ready") {
+        const headers = { ...(details.requestHeaders || {}) };
+        headers["X-CyberTrace-Desktop-Token"] = manager.getDesktopToken();
+        callback({ requestHeaders: headers });
+        return;
+      }
+    }
+    callback({});
   });
 
   defaultSession.webRequest.onHeadersReceived((details, callback) => {
@@ -265,7 +375,6 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  // Strict main-window navigation guard
   win.webContents.on("will-navigate", (event, targetUrl) => {
     if (
       isLoopbackOrigin(targetUrl, activeBackendPort) ||
@@ -282,7 +391,6 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  // Allow Firebase/Google OAuth popups in-app; open safe https links externally; deny all else
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedOAuthPopupUrl(url, firebaseAuthDomain)) {
       return {
@@ -317,6 +425,23 @@ function createMainWindow(): BrowserWindow {
   });
 
   return win;
+}
+
+async function restartAndReloadWindow(): Promise<{ ok: boolean; port?: number; databaseReady?: boolean; error?: string }> {
+  try {
+    const manager = getBackendManager();
+    const { port, databaseReady } = await manager.restart();
+    activeBackendPort = port;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(`http://localhost:${port}/`);
+    }
+    return { ok: true, port, databaseReady };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Failed to restart local forensic backend.",
+    };
+  }
 }
 
 function registerIpcHandlers() {
@@ -365,8 +490,125 @@ function registerIpcHandlers() {
 
   ipcMain.handle("cybertrace:restart-backend", async (event) => {
     assertTrustedIpcSender(event);
-    // Stage D will wire BackendManager.restart() here
-    return { ok: false, error: "Local backend manager will be connected in Stage D." };
+    return restartAndReloadWindow();
+  });
+
+  ipcMain.handle("cybertrace:get-onboarding-state", async (event): Promise<DesktopOnboardingState> => {
+    assertTrustedIpcSender(event);
+    const store = getConfigStore();
+    const cfg = store.loadConfig();
+    const manager = getBackendManager();
+    const databaseReady = manager.getPort() ? await manager.refreshReadiness() : false;
+    const frontendIndex = path.join(appRootDir, "frontend", "dist", "index.html");
+
+    const updatedStatus: DesktopStatusPayload = {
+      ...currentStatus,
+      databaseReady,
+    };
+    currentStatus = updatedStatus;
+
+    return {
+      needsOnboarding: !cfg.onboardingCompleted || !databaseReady,
+      onboardingCompleted: cfg.onboardingCompleted,
+      onboardingCompletedAt: cfg.onboardingCompletedAt,
+      hasStoredDbPassword: store.hasDatabasePassword(),
+      database: cfg.database,
+      aiPreferences: cfg.aiPreferences,
+      systemChecks: {
+        platform: process.platform,
+        arch: process.arch,
+        nodeVersion: process.versions.node,
+        electronVersion: process.versions.electron,
+        userDataWritable: checkUserDataWritable(),
+        safeStorageAvailable: store.isSafeStorageAvailable(),
+        frontendBundleReady: fs.existsSync(frontendIndex),
+      },
+      firebaseStatus: firebaseSummary,
+      aiReadiness: {
+        envConfigured: hasEnvAiApiKey(),
+        primaryModel: cfg.aiPreferences.primaryModel,
+        fallbackModel: cfg.aiPreferences.fallbackModel,
+        timeoutMs: cfg.aiPreferences.timeoutMs,
+      },
+      backendStatus: updatedStatus,
+    };
+  });
+
+  ipcMain.handle("cybertrace:test-db-connection", async (event, rawConfig: unknown) => {
+    assertTrustedIpcSender(event);
+    const store = getConfigStore();
+    const current = store.loadConfig();
+    const parsed = sanitizeDbInput(rawConfig, current.database);
+    const effectivePassword =
+      parsed.password !== undefined && parsed.password.length > 0
+        ? parsed.password
+        : store.loadDatabasePassword();
+    return probePostgresConnection(parsed, effectivePassword);
+  });
+
+  ipcMain.handle(
+    "cybertrace:save-db-config",
+    async (event, rawConfig: unknown, rawOptions?: { restart?: boolean }) => {
+      assertTrustedIpcSender(event);
+      try {
+        const store = getConfigStore();
+        const current = store.loadConfig();
+        const parsed = sanitizeDbInput(rawConfig, current.database);
+        store.saveDatabaseConfig(parsed, parsed.password);
+        if (rawOptions?.restart !== false) {
+          const restarted = await restartAndReloadWindow();
+          return {
+            ok: restarted.ok,
+            databaseReady: restarted.databaseReady,
+            error: restarted.error,
+          };
+        }
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Could not save database configuration.",
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "cybertrace:save-ai-preferences",
+    async (event, rawPrefs: unknown, rawOptions?: { restart?: boolean }) => {
+      assertTrustedIpcSender(event);
+      try {
+        const store = getConfigStore();
+        const prefs = (rawPrefs && typeof rawPrefs === "object" ? rawPrefs : {}) as Partial<DesktopAiPreferencesInput>;
+        const updated = store.saveAiPreferences(prefs);
+        if (rawOptions?.restart) {
+          await restartAndReloadWindow();
+        }
+        return { ok: true, aiPreferences: updated.aiPreferences };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Could not save AI preferences.",
+        };
+      }
+    },
+  );
+
+  ipcMain.handle("cybertrace:complete-onboarding", async (event) => {
+    assertTrustedIpcSender(event);
+    const store = getConfigStore();
+    const updated = store.markOnboardingCompleted(true);
+    return {
+      ok: true,
+      onboardingCompletedAt: updated.onboardingCompletedAt,
+    };
+  });
+
+  ipcMain.handle("cybertrace:reopen-onboarding", async (event) => {
+    assertTrustedIpcSender(event);
+    const store = getConfigStore();
+    store.markOnboardingCompleted(false);
+    return { ok: true };
   });
 }
 
@@ -387,9 +629,7 @@ function setupApplicationMenu() {
       void shell.openPath(getLogsDirectory());
     },
     onRestartBackend: () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.reload();
-      }
+      void restartAndReloadWindow();
     },
     onShowAbout: () => {
       const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
@@ -429,8 +669,15 @@ app.on("second-instance", () => {
   mainWindow.focus();
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (isQuitting) return;
   isQuitting = true;
+  if (backendManager) {
+    event.preventDefault();
+    void backendManager.stop().finally(() => {
+      app.quit();
+    });
+  }
 });
 
 app.on("window-all-closed", () => {
@@ -447,7 +694,6 @@ if (gotSingleInstanceLock) {
 
     mainWindow = createMainWindow();
 
-    // Optional Stage C override URL (Stage D wires managed loopback backend here)
     const configuredUrl = process.env.CYBERTRACE_DESKTOP_URL?.trim();
     if (configuredUrl && isLoopbackOrigin(configuredUrl)) {
       const parsed = new URL(configuredUrl);
@@ -459,11 +705,29 @@ if (gotSingleInstanceLock) {
         databaseReady: true,
       });
       await mainWindow.loadURL(parsed.toString());
-    } else {
-      await mainWindow.loadFile(loadingHtmlPath);
+      return;
+    }
+
+    await mainWindow.loadFile(loadingHtmlPath);
+    const manager = getBackendManager();
+    try {
+      const { port, databaseReady } = await manager.start();
+      activeBackendPort = port;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(`http://localhost:${port}/`);
+      }
       broadcastStatus({
-        phase: "starting",
-        message: "Desktop shell ready. Backend process manager will connect in Stage D.",
+        phase: "ready",
+        message: databaseReady
+          ? "CyberTrace services and PostgreSQL are connected."
+          : "CyberTrace local service started. Complete database setup to continue.",
+        backendPort: port,
+        databaseReady,
+      });
+    } catch (err) {
+      broadcastStatus({
+        phase: "error",
+        message: err instanceof Error ? err.message : "Failed to start local CyberTrace backend.",
         backendPort: null,
         databaseReady: false,
       });

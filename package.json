@@ -1,7 +1,10 @@
 {
   "name": "cybertrace",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "CyberTrace Digital Forensics & Incident Response Platform",
+  "homepage": "https://github.com/fatim250/Cyber-Trace",
+  "author": "CyberTrace Engineering",
   "type": "module",
   "main": "dist-desktop/main.js",
   "workspaces": [
@@ -17,7 +20,11 @@
     "typecheck:desktop": "tsc -p desktop/tsconfig.json --noEmit",
     "start": "node server.ts",
     "lint": "node --check server.ts && node --check src/app.ts && node --check src/db/index.ts && node --check src/db/schema.ts && node --check src/db/repository.ts && node --check src/middleware/auth.ts && node --check src/middleware/security.ts && node --check src/validation/schemas.ts && node --check src/auth/rbac.ts && node --check src/services/iocExport.ts && node --check server/assistant.js",
-    "test": "node --test server/tests/*.test.ts"
+    "test": "node --test server/tests/*.test.ts",
+    "test:ui": "vitest run --config frontend/vitest.config.js",
+    "dist:dir": "npm run build && electron-builder --linux --dir",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb",
+    "dist:win": "npm run build && electron-builder --win nsis"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -32,10 +39,14 @@
     "tsx": "^4.23.15"
   },
   "devDependencies": {
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
-    "typescript": "^7.0.2"
+    "jsdom": "^31.3.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

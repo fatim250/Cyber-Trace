@@ -1,6 +1,5 @@
-import { buildAuthHeaders } from "./authToken.js";
+import { apiRequest } from "./apiClient.js";
 
-const API_BASE_URL = import.meta.env.VITE_CYBERTRACE_API_URL?.trim();
 const DASHBOARD_PATH = "/api/v1/dashboard/overview";
 
 function isRecord(value) {
@@ -25,25 +24,12 @@ function validateDashboardPayload(payload) {
 }
 
 export async function loadDashboardData({ signal } = {}) {
-  const baseUrl = API_BASE_URL ? API_BASE_URL.replace(/\/+$/, "") : "";
-  const url = `${baseUrl}${DASHBOARD_PATH}`;
-  const headers = await buildAuthHeaders();
-  const response = await fetch(url, {
-    headers,
-    signal,
-  });
-
-  if (!response.ok) {
-    let message = `Dashboard data could not be loaded (HTTP ${response.status}).`;
-    try {
-      const err = await response.json();
-      if (err?.error?.message) message = err.error.message;
-    } catch {
-      // ignore
-    }
-    throw new Error(message);
-  }
-
-  const payload = validateDashboardPayload(await response.json());
+  const payload = validateDashboardPayload(
+    await apiRequest(DASHBOARD_PATH, {
+      signal,
+      requireJson: true,
+      fallbackErrorMessage: "Dashboard data could not be loaded.",
+    }),
+  );
   return { mode: "live", data: payload };
 }

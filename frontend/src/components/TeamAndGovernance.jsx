@@ -13,6 +13,7 @@ import {
   getTeam,
   getWorkspacePrefs,
   saveWorkspacePrefs,
+  testAssistantConnection,
   updateOrganizationName,
   updateTeamMember,
 } from "../services/workspaceApi.js";
@@ -677,8 +678,18 @@ export function SettingsPage() {
   const { openAssistant } = useAssistant();
   const { profile, hasPermission, refreshProfile, signOut } = useAuth();
   const canManageTeam = hasPermission("manage_team");
+  const desktopApi = typeof window !== "undefined" ? window.cybertraceDesktop : null;
+
   const [cases, setCases] = useState([]);
   const [aiStatus, setAiStatus] = useState(null);
+  const [aiProbe, setAiProbe] = useState(null);
+  const [testingAi, setTestingAi] = useState(false);
+
+  const [desktopInfo, setDesktopInfo] = useState(null);
+  const [onboardingState, setOnboardingState] = useState(null);
+  const [desktopBusy, setDesktopBusy] = useState("");
+  const [dbProbe, setDbProbe] = useState(null);
+
   const [orgName, setOrgName] = useState(profile?.organizationName || "");
   const [prefs, setPrefs] = useState(() => getWorkspacePrefs());
   const [savedNotice, setSavedNotice] = useState("");
@@ -688,13 +699,27 @@ export function SettingsPage() {
     setOrgName(profile?.organizationName || "");
   }, [profile?.organizationName]);
 
+  const loadSettingsData = useCallback(async () => {
+    const [caseRes, statusRes] = await Promise.all([
+      getCases({ limit: 50 }).catch(() => ({ items: [] })),
+      getAssistantStatus().catch(() => ({ configured: false })),
+    ]);
+    setCases(caseRes.items || []);
+    setAiStatus(statusRes);
+
+    if (desktopApi?.getRuntimeInfo && desktopApi?.getOnboardingState) {
+      const [rt, ob] = await Promise.all([
+        desktopApi.getRuntimeInfo().catch(() => null),
+        desktopApi.getOnboardingState().catch(() => null),
+      ]);
+      setDesktopInfo(rt);
+      setOnboardingState(ob);
+    }
+  }, [desktopApi]);
+
   useEffect(() => {
-    Promise.all([getCases({ limit: 50 }), getAssistantStatus().catch(() => ({ configured: false }))])
-      .then(([caseRes, statusRes]) => {
-        setCases(caseRes.items || []);
-        setAiStatus(statusRes);
-      });
-  }, []);
+    loadSettingsData();
+  }, [loadSettingsData]);
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -712,13 +737,64 @@ export function SettingsPage() {
     }
   };
 
+  const handleTestAiConnection = async () => {
+    setTestingAi(true);
+    setError("");
+    try {
+      const res = await testAssistantConnection();
+      setAiProbe(res);
+      const refreshedStatus = await getAssistantStatus().catch(() => null);
+      if (refreshedStatus) setAiStatus(refreshedStatus);
+    } catch (cause) {
+      setAiProbe({
+        ok: false,
+        message: cause instanceof Error ? cause.message : "AI connection test failed.",
+      });
+    } finally {
+      setTestingAi(false);
+    }
+  };
+
+  const handleTestDesktopDb = async () => {
+    if (!desktopApi?.testDbConnection || !onboardingState?.database) return;
+    setDesktopBusy("test-db");
+    setError("");
+    try {
+      const res = await desktopApi.testDbConnection(onboardingState.database);
+      setDbProbe(res);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Database test failed.");
+    } finally {
+      setDesktopBusy("");
+    }
+  };
+
+  const handleRestartDesktopBackend = async () => {
+    if (!desktopApi?.restartBackend) return;
+    setDesktopBusy("restart-backend");
+    setError("");
+    try {
+      const res = await desktopApi.restartBackend();
+      if (!res.ok) {
+        setError(res.error || "Could not restart local backend.");
+      } else {
+        setSavedNotice(`Local backend restarted on 127.0.0.1:${res.port}.`);
+        await loadSettingsData();
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not restart local backend.");
+    } finally {
+      setDesktopBusy("");
+    }
+  };
+
   return (
     <WorkspaceLayout mode="live" cases={cases} pageTitle="Settings" showSearch={false}>
       <div className="page-heading">
         <div>
           <span className="eyebrow">WORKSPACE CONFIGURATION</span>
           <h1>Settings</h1>
-          <p>Review your verified Google account, RBAC role, organization profile, and investigation defaults.</p>
+          <p>Review your verified Google account, RBAC role, AI Copilot diagnostics, and workspace runtime.</p>
         </div>
         <button type="button" className="secondary-button" onClick={signOut}>
           Sign out
@@ -784,8 +860,8 @@ export function SettingsPage() {
         <section className="panel settings-ai-card">
           <div className="case-list-toolbar">
             <div>
-              <h2>AI Investigation Assistant</h2>
-              <p>Server-side assistant integration grounded strictly in your organization's cases, evidence, and logs.</p>
+              <h2>AI Investigation Copilot</h2>
+              <p>Server-side Gemini Interactions integration grounded strictly in your organization's cases, evidence, and logs.</p>
             </div>
             {aiStatus && (
               <span className={`ai-conn-meta ${aiStatus.configured ? "is-ready" : "is-offline"}`}>
@@ -793,17 +869,129 @@ export function SettingsPage() {
               </span>
             )}
           </div>
+
+          <dl className="case-detail-list">
+            <div><dt>Primary Model</dt><dd className="mono-cell">{aiStatus?.primaryModel || aiStatus?.model || "gemini-4-hydrogen"}</dd></div>
+            <div><dt>Fallback Model</dt><dd className="mono-cell">{aiStatus?.fallbackModel || "gemini-3.5-flash-lite"}</dd></div>
+            <div><dt>Requests / Fallbacks</dt><dd className="tabular-nums">{aiStatus?.diagnostics?.requestCount ?? 0} / {aiStatus?.diagnostics?.fallbackCount ?? 0}</dd></div>
+            <div><dt>Last Latency</dt><dd className="tabular-nums">{aiStatus?.diagnostics?.lastLatencyMs ? `${aiStatus.diagnostics.lastLatencyMs} ms` : "—"}</dd></div>
+          </dl>
+
           <p className="settings-ai-note">
             {aiStatus?.configured
-              ? `Ready (${aiStatus.model || "Gemini"}). Open the assistant from any case, log workbench, or header button.`
-              : "AI service is awaiting server secret configuration."}
+              ? "Server GEMINI_API_KEY is configured. Keys remain server-side only and are never exposed in the UI."
+              : "AI service is awaiting external server GEMINI_API_KEY environment configuration."}
           </p>
-          <div>
+
+          {aiProbe && (
+            <div className={`wizard-probe-box${aiProbe.ok ? "" : " is-fail"}`} role="status">
+              <strong>{aiProbe.ok ? "AI Connection Verified" : "AI Connection Check Failed"}</strong>
+              <p>{aiProbe.message}</p>
+            </div>
+          )}
+
+          <div className="wizard-inline-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={testingAi}
+              onClick={handleTestAiConnection}
+            >
+              <Icon name="refresh" size={14} /> {testingAi ? "Testing AI…" : "Test AI Connection"}
+            </button>
             <button type="button" className="secondary-button" onClick={() => openAssistant({})}>
-              <Icon name="assistant" size={15} /> Open AI Assistant
+              <Icon name="assistant" size={15} /> Open AI Workbench
             </button>
           </div>
         </section>
+
+        {desktopApi && (
+          <section className="panel settings-ai-card" aria-label="Desktop Runtime and Database">
+            <div className="case-list-toolbar">
+              <div>
+                <h2>Desktop Runtime & PostgreSQL</h2>
+                <p>Manage local loopback forensic services, database connectivity, diagnostic logs, and initial setup.</p>
+              </div>
+              <span className={`ai-conn-meta ${onboardingState?.backendStatus?.databaseReady ? "is-ready" : "is-offline"}`}>
+                {onboardingState?.backendStatus?.databaseReady ? "DB Connected" : "Check DB"}
+              </span>
+            </div>
+
+            <dl className="case-detail-list">
+              <div>
+                <dt>Application Version</dt>
+                <dd className="mono-cell">
+                  {desktopInfo?.appVersion || "1.0.0"} ({desktopInfo?.platform || desktopApi.platform} / {desktopInfo?.arch || desktopApi.arch})
+                </dd>
+              </div>
+              <div>
+                <dt>Local Backend</dt>
+                <dd className="mono-cell tabular-nums">
+                  {onboardingState?.backendStatus?.backendPort
+                    ? `127.0.0.1:${onboardingState.backendStatus.backendPort} (${onboardingState.backendStatus.phase})`
+                    : onboardingState?.backendStatus?.phase || "starting"}
+                </dd>
+              </div>
+              <div>
+                <dt>PostgreSQL Target</dt>
+                <dd className="mono-cell">
+                  {onboardingState?.database
+                    ? `${onboardingState.database.host}:${onboardingState.database.port}/${onboardingState.database.database}`
+                    : "Not configured"}
+                </dd>
+              </div>
+              <div>
+                <dt>TLS / Keychain</dt>
+                <dd>
+                  {onboardingState?.database?.ssl ? "SSL Enabled" : "SSL Off"} ·{" "}
+                  {onboardingState?.systemChecks?.safeStorageAvailable ? "OS Keychain Active" : "Fallback Storage"}
+                </dd>
+              </div>
+            </dl>
+
+            {dbProbe && (
+              <div className={`wizard-probe-box${dbProbe.ok ? "" : " is-fail"}`} role="status">
+                <strong>
+                  {dbProbe.ok ? "PostgreSQL Verified" : "PostgreSQL Probe Failed"} · {dbProbe.latencyMs} ms
+                </strong>
+                <p>{dbProbe.message}</p>
+              </div>
+            )}
+
+            <div className="wizard-inline-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={desktopBusy === "test-db"}
+                onClick={handleTestDesktopDb}
+              >
+                {desktopBusy === "test-db" ? "Testing DB…" : "Test Database"}
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={desktopBusy === "restart-backend"}
+                onClick={handleRestartDesktopBackend}
+              >
+                <Icon name="refresh" size={14} /> {desktopBusy === "restart-backend" ? "Restarting…" : "Restart Local Backend"}
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => desktopApi.openLogsFolder?.()}
+              >
+                Open Logs Folder
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => window.dispatchEvent(new CustomEvent("cybertrace:open-desktop-onboarding"))}
+              >
+                Run Setup Wizard
+              </button>
+            </div>
+          </section>
+        )}
       </div>
     </WorkspaceLayout>
   );

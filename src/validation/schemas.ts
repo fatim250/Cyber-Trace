@@ -695,7 +695,16 @@ export function parseTeamUpdatePayload(body: unknown) {
 
 const ASSISTANT_CHAT_FIELDS = new Set(["messages", "caseId", "extraContext"]);
 const ASSISTANT_ANALYZE_FIELDS = new Set(["mode", "input", "caseId", "extraContext"]);
-const ASSISTANT_MODES = new Set(["case", "logs", "timeline", "report"]);
+export const ASSISTANT_MODES = new Set([
+  "case",
+  "evidence",
+  "timeline",
+  "ioc",
+  "finding",
+  "next_steps",
+  "report",
+  "logs",
+]);
 
 export function parseAssistantChatPayload(body: unknown) {
   if (!isPlainObject(body)) {
@@ -747,7 +756,13 @@ export function parseAssistantAnalyzePayload(body: unknown) {
   let mode = "case";
   if (body.mode !== undefined) {
     if (typeof body.mode !== "string" || !ASSISTANT_MODES.has(body.mode.trim())) {
-      details.push(makeDetail(["body", "mode"], "Analysis mode must be case, logs, timeline, or report.", "enum"));
+      details.push(
+        makeDetail(
+          ["body", "mode"],
+          `Analysis mode must be one of: ${Array.from(ASSISTANT_MODES).join(", ")}.`,
+          "enum",
+        ),
+      );
     } else {
       mode = body.mode.trim();
     }

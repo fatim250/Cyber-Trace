@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { BrowserRouter, Link, Route, Routes, useNavigate } from "react-router-dom";
 
 import AiAssistantDrawer from "./components/AiAssistantDrawer.jsx";
@@ -8,6 +8,7 @@ import { AssistantProvider, useAssistant } from "./components/AssistantContext.j
 import { AuthProvider, ProtectedRoute, useAuth } from "./components/AuthContext.jsx";
 import { CaseDetailsPage, CasesPage, EditCasePage, NewCasePage } from "./components/CaseManagement.jsx";
 import { AnalyticsPanels, MetricCards, SectionHeading } from "./components/DashboardSections.jsx";
+import DesktopOnboardingWizard from "./components/DesktopOnboardingWizard.jsx";
 import { EvidenceWorkspace } from "./components/EvidenceWorkspace.jsx";
 import Icon from "./components/Icon.jsx";
 import { ActivityTimelinePanel, CasesPanel, EvidenceIntegrityPanel } from "./components/InvestigationPanels.jsx";
@@ -174,6 +175,74 @@ function AuthenticatedDrawer() {
 }
 
 export default function App() {
+  const desktopApi = typeof window !== "undefined" ? window.cybertraceDesktop : null;
+  const [onboardingChecked, setOnboardingChecked] = useState(!desktopApi?.getOnboardingState);
+  const [onboardingState, setOnboardingState] = useState(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+
+  const checkDesktopOnboarding = useCallback(async () => {
+    if (!desktopApi?.getOnboardingState) {
+      setOnboardingChecked(true);
+      setShowOnboarding(false);
+      return;
+    }
+    try {
+      const state = await desktopApi.getOnboardingState();
+      setOnboardingState(state);
+      setShowOnboarding(Boolean(state?.needsOnboarding));
+    } catch {
+      setShowOnboarding(false);
+    } finally {
+      setOnboardingChecked(true);
+    }
+  }, [desktopApi]);
+
+  useEffect(() => {
+    checkDesktopOnboarding();
+  }, [checkDesktopOnboarding]);
+
+  useEffect(() => {
+    const onOpenWizard = () => {
+      setOnboardingChecked(false);
+      desktopApi?.getOnboardingState?.()
+        .then((st) => setOnboardingState(st))
+        .catch(() => {})
+        .finally(() => {
+          setShowOnboarding(true);
+          setOnboardingChecked(true);
+        });
+    };
+    window.addEventListener("cybertrace:open-desktop-onboarding", onOpenWizard);
+    return () => window.removeEventListener("cybertrace:open-desktop-onboarding", onOpenWizard);
+  }, [desktopApi]);
+
+  if (!onboardingChecked) {
+    return (
+      <div className="auth-screen">
+        <section className="auth-card auth-loading-card" aria-busy="true">
+          <div className="auth-brand">
+            <span className="brand-mark"><Icon name="shield" size={20} /></span>
+            <span>CyberTrace Desktop</span>
+          </div>
+          <h1>Checking desktop readiness</h1>
+          <p>Verifying local backend service and database state.</p>
+        </section>
+      </div>
+    );
+  }
+
+  if (showOnboarding) {
+    return (
+      <DesktopOnboardingWizard
+        initialState={onboardingState}
+        onComplete={() => {
+          setShowOnboarding(false);
+        }}
+        onCancel={onboardingState?.onboardingCompleted ? () => setShowOnboarding(false) : null}
+      />
+    );
+  }
+
   return (
     <AuthProvider>
       <BrowserRouter>

@@ -57,6 +57,7 @@ export function AssistantProvider({ children }) {
   const [triageMode, setTriageMode] = useState("case");
   const [triageInput, setTriageInput] = useState("");
   const [triageResult, setTriageResult] = useState(null);
+  const [triageMeta, setTriageMeta] = useState(null);
 
   // Hydrate user/org-scoped saved threads whenever authenticated profile changes
   useEffect(() => {
@@ -219,6 +220,8 @@ export function AssistantProvider({ children }) {
         setTriageInput,
         triageResult,
         setTriageResult,
+        triageMeta,
+        setTriageMeta,
       }}
     >
       {children}

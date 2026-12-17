@@ -2045,40 +2045,46 @@ export const pgRepository: CyberTraceRepository = {
         );
         if (match) {
           const detail = await serializeCaseDetailRow(orgId, match);
+          const payload = {
+            scope: "single_case",
+            case: serializeCaseRow(match),
+            evidence: detail.evidence.slice(0, 25),
+            eventsAndFindings: detail.events.slice(0, 40),
+            auditHistory: detail.auditHistory.slice(-25),
+            teamMembers: teamSummary,
+          };
+          const serialized = JSON.stringify(payload, null, 2);
+          if (serialized.length <= 30000) return serialized;
           return JSON.stringify(
             {
-              scope: "single_case",
-              case: serializeCaseRow(match),
-              evidence: detail.evidence,
-              eventsAndFindings: detail.events,
-              auditHistory: detail.auditHistory,
-              teamMembers: teamSummary,
+              ...payload,
+              evidence: payload.evidence.slice(0, 12),
+              eventsAndFindings: payload.eventsAndFindings.slice(0, 20),
+              auditHistory: payload.auditHistory.slice(-10),
+              truncated: true,
             },
             null,
             2,
-          );
+          ).slice(0, 30000);
         }
       }
 
-      return JSON.stringify(
-        {
-          scope: "workspace_overview",
-          activeCases: activeCaseRows.map(serializeCaseRow),
-          evidenceSummary: evRows.map((ev) => ({
-            id: ev.evidenceCode,
-            caseNumber: ev.caseNumber,
-            name: ev.name,
-            artifactType: ev.artifactType,
-            sourceHost: ev.sourceHost,
-            comparisonPerformed: ev.comparisonPerformed,
-            sha256Matches: ev.sha256Matches,
-          })),
-          recentEventsAndFindings: eventRows.slice(0, 15).map(serializeEventRow),
-          teamMembers: teamSummary,
-        },
-        null,
-        2,
-      );
+      const workspacePayload = {
+        scope: "workspace_overview",
+        activeCases: activeCaseRows.slice(0, 20).map(serializeCaseRow),
+        evidenceSummary: evRows.slice(0, 25).map((ev) => ({
+          id: ev.evidenceCode,
+          caseNumber: ev.caseNumber,
+          name: ev.name,
+          artifactType: ev.artifactType,
+          sourceHost: ev.sourceHost,
+          comparisonPerformed: ev.comparisonPerformed,
+          sha256Matches: ev.sha256Matches,
+        })),
+        recentEventsAndFindings: eventRows.slice(0, 20).map(serializeEventRow),
+        teamMembers: teamSummary,
+      };
+      return JSON.stringify(workspacePayload, null, 2).slice(0, 30000);
     });
   },
 };
