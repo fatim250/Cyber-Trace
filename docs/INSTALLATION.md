@@ -2,21 +2,28 @@
 
 ## Supported Platforms
 
-- **Windows 10 / 11 (x64)**: `CyberTrace-Setup-1.0.0.exe` (NSIS installer; allows custom install directory; preserves `%APPDATA%\CyberTrace` user configuration and database settings on upgrades and uninstall).
+- **Windows 10 / 11 (x64)**: `CyberTrace-Setup-1.0.0.exe` (NSIS installer; allows custom install directory; creates Desktop and Start Menu shortcuts; preserves `%APPDATA%\CyberTrace` configuration and encrypted database credentials on upgrade and uninstall).
 - **Linux (x64)**:
-  - `CyberTrace-1.0.0.AppImage` (portable executable bundle)
-  - `CyberTrace-1.0.0.deb` (Debian / Ubuntu package)
-- **Web / Server Deployment**: Browser-based deployment remains fully supported via `npm start` on port `3000`.
-- **macOS**: Not supported or validated in CyberTrace v1.0.0.
+  - `CyberTrace-1.0.0.AppImage` (portable AppImage bundle)
+  - `CyberTrace-1.0.0.deb` (Debian / Ubuntu package with `cybertrace.desktop` application launcher)
+- **Web / Server Deployment**: Browser-based deployment remains supported via `npm start` on port `3000`.
+- **macOS**: Not supported or packaged in CyberTrace v1.0.0.
 
 ## Prerequisites
 
-1. **PostgreSQL 16+** (local PostgreSQL instance or hosted Cloud SQL PostgreSQL).
-   - Ensure the database schema has been initialized using `drizzle/0000_initial_schema.sql` (or `npx drizzle-kit push --config=src/db/drizzle.config.ts`).
+1. **PostgreSQL 16+ (Required — Not Bundled)**:
+   - CyberTrace Desktop does **not** include an embedded PostgreSQL server. Connect it to a local PostgreSQL service, Docker PostgreSQL (`docker compose up -d postgres`), or hosted Cloud SQL PostgreSQL.
+   - Initialize the schema on a fresh database using `drizzle/0000_initial_schema.sql` (or `npx drizzle-kit push --config=src/db/drizzle.config.ts`).
 2. **Firebase Authentication**:
    - `firebase-applet-config.json` is bundled with the release for Google Sign-In.
 3. **AI Investigation Copilot (Optional)**:
-   - Set `GEMINI_API_KEY` in the runtime environment if you want Gemini AI chat and structured triage enabled. The full forensic workspace works normally if `GEMINI_API_KEY` is omitted.
+   - Set `GEMINI_API_KEY` in the runtime environment if you want Gemini AI chat and structured triage enabled. All non-AI forensic features work normally if `GEMINI_API_KEY` is omitted.
+
+## Unsigned Installer Notice
+
+Release installers are currently **unsigned** (no Authenticode or GPG signing certificate is configured). Always verify `SHA256SUMS.txt` before running installers:
+
+- **Windows SmartScreen**: Windows may display *"Windows protected your PC"*. Click **More info -> Run anyway** after verifying the file hash.
 
 ## Installing on Windows 10 / 11
 
@@ -38,11 +45,12 @@ chmod +x CyberTrace-1.0.0.AppImage
 ./CyberTrace-1.0.0.AppImage
 ```
 
-*(If your distribution restricts unprivileged user namespaces, run with `--no-sandbox` or enable user namespaces according to your OS policy.)*
+*(If your distribution restricts unprivileged user namespaces, run `./CyberTrace-1.0.0.AppImage --no-sandbox` or enable user namespaces per your OS policy.)*
 
 ### Option B: Debian / Ubuntu (`.deb`)
 
 ```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
 sudo apt install ./CyberTrace-1.0.0.deb
 cybertrace
 ```
@@ -52,4 +60,4 @@ cybertrace
 - **Windows**: `%APPDATA%\CyberTrace\` (`desktop-config.json`, encrypted `desktop-secrets.enc`, `logs\backend.log`)
 - **Linux**: `~/.config/CyberTrace/` (`desktop-config.json`, encrypted `desktop-secrets.enc`, `logs/backend.log`)
 
-Upgrading CyberTrace preserves your saved PostgreSQL host, encrypted credentials, and onboarding completion state.
+Upgrading or uninstalling CyberTrace preserves your saved PostgreSQL host, OS-encrypted credentials, and onboarding state unless you manually remove those user data directories.

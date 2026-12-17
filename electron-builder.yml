@@ -54,6 +54,7 @@ linux:
   icon: desktop/assets/icons
   category: Utility;Security;
   executableName: cybertrace
+  syncDesktopName: true
   artifactName: CyberTrace-${version}.${ext}
   maintainer: CyberTrace Engineering <support@cybertrace.local>
   synopsis: CyberTrace Digital Forensics & Incident Response Platform

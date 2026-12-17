@@ -1,80 +1,108 @@
 # CyberTrace (v1.0.0)
 
-CyberTrace is a multi-tenant digital forensics and incident response (DFIR) platform available both as a **cross-platform Electron Desktop application (Windows 10/11 & Linux)** and a **browser-deployed web application** powered by **TypeScript, Express, Drizzle ORM, PostgreSQL**, **Firebase Google Authentication**, **React 19 + Vite**, and a server-side **Gemini Investigation Copilot**.
+CyberTrace is a multi-tenant digital forensics and incident response (DFIR) platform available both as a **native Electron Desktop application (Windows 10/11 & Linux)** and a **browser-deployed web application** built with **TypeScript, Express, Drizzle ORM, PostgreSQL**, **Firebase Google Authentication**, **React 19 + Vite**, and a server-side **Gemini Investigation Copilot**.
 
-## Architecture Overview
+## What CyberTrace Does
 
-- **Backend Entry & HTTP App**: `server.ts` starts Express on `PORT` (default `3000`, or ephemeral loopback port `0` in Desktop mode) via `createApp()` in `src/app.ts`.
-- **Database Layer (PostgreSQL + Drizzle ORM)**:
-  - `src/db/index.ts` manages the `pg.Pool` connection using structured `SQL_HOST`, `SQL_PORT`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`, and `SQL_SSL` environment variables.
-  - `src/db/schema.ts` and `drizzle/0000_initial_schema.sql` define 8 relational tables (`organizations`, `users`, `organization_members`, `cases`, `evidence_items`, `custody_entries`, `timeline_events`, `audit_logs`) with organization scoping, foreign keys, and indexes.
-  - `src/db/repository.ts` wraps multi-step mutations in `db.transaction(...)` for atomic audit and custody updates.
-- **Authentication & Authorization**:
-  - `src/middleware/auth.ts` verifies Firebase ID tokens via `firebase-admin` (`src/lib/firebase-admin.ts`), enforces suspended-user blocking, requires `email_verified` before linking pending invitations, and rejects missing or expired Bearer tokens.
-  - `src/auth/rbac.ts` enforces 4 database-derived roles per organization: `Admin`, `Lead Investigator`, `Analyst`, and `Read-Only Auditor`.
-- **Security & Validation**:
-  - `src/middleware/security.ts` applies HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, API CSP), strict `CORS_ALLOWED_ORIGINS` enforcement, per-launch desktop token checks, `X-Request-Id` correlation logging, and post-auth rate limiting.
-  - `src/validation/schemas.ts` validates request bodies and rejects unexpected extra properties (`extra_forbidden`) against mass assignment.
-- **Threat Intel & AI Investigation Copilot**:
-  - `src/services/iocExport.ts` builds STIX 2.1 bundles and MISP event exports (`/api/v1/iocs/export`).
-  - `server/assistant.js` implements the `@google/genai` Interactions API (`ai.interactions.create`, `store: false`) with streaming chat, structured 8-workflow triage (`case`, `evidence`, `timeline`, `ioc`, `finding`, `next_steps`, `report`, `logs`), configurable fallback model reporting, untrusted-data isolation, and `POST /api/v1/assistant/test`.
-- **Desktop Application (`desktop/`)**:
-  - Hardened Electron main & preload runtime (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, loopback origin guard, safe OAuth popup rules).
-  - `desktop/services/backendManager.ts` manages the local Express service with automatic log rotation (`userData/logs/backend.log`), `desktop/services/configStore.ts` encrypts DB passwords via OS `safeStorage`, and `desktop/services/dbProbe.ts` powers the **First-Launch Setup Wizard**.
-- **Frontend (`frontend/`)**:
-  - React 19 + React Router + Tailwind CSS v4 + dark DFIR design system (`frontend/src/styles.css`).
+- **Multi-Tenant Case & Investigation Management**: Organization-isolated forensic cases, status lifecycle (`Open`, `In Progress`, `Closed`), and role-based access control (`Admin`, `Lead Investigator`, `Analyst`, `Read-Only Auditor`).
+- **Evidence Registration & SHA-256 Chain of Custody**: Cryptographic SHA-256 evidence registration, live integrity verification checks (`match` / `mismatch`), and atomic custody transfer ledger entries.
+- **Forensic Timelines, Findings & Threat Intel Exports**: Event timeline correlation, severity/IOC tracking, **STIX 2.1** bundle export, **MISP** event export, and printable forensic case dossiers.
+- **Team Governance & Audit Logs**: Member invitations (`email_verified` enforcement), role assignment, account suspension enforcement, and immutable security audit logs.
+- **AI Investigation Copilot**: Server-side Gemini Interactions API assistant supporting freeform forensic chat and 8 structured DFIR triage workflows (`case`, `evidence`, `timeline`, `ioc`, `finding`, `next_steps`, `report`, `logs`).
+- **Desktop Workspace & First-Launch Setup**: Hardened Electron shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, OS `safeStorage` credential encryption, managed loopback Express process, and a 5-step Setup Wizard).
 
-## Local Development Setup
+## UI Modules & Workspace Navigation
 
-1. **Copy environment template**:
+- `Overview` (`/dashboard`) — Case telemetry, severity overview, recent evidence and custody checks.
+- `Cases` (`/cases`) & `Case Workspace` (`/cases/:id`) — Case creation, evidence registration, SHA-256 verification, chain of custody, timeline events, IOC exports, and printable reports.
+- `AI Copilot` (`/assistant`) — Context-aware streaming chat and 8 structured DFIR triage workflows.
+- `Team`, `Audit Logs`, and `Settings` (`/team`, `/audit`, `/settings`) — Member RBAC governance, audit trail review, AI diagnostics & probe, and desktop PostgreSQL reconfiguration.
 
+## Desktop Installation (Windows & Linux)
+
+Download the release package for your operating system from **GitHub Releases** (`v1.0.0`):
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| **Windows 10/11 (x64)** | `CyberTrace-Setup-1.0.0.exe` | NSIS installer (Start Menu & Desktop shortcuts; preserves `%APPDATA%\CyberTrace` on upgrade/uninstall) |
+| **Linux (x64 Portable)** | `CyberTrace-1.0.0.AppImage` | Single portable executable (`chmod +x` and run) |
+| **Linux (x64 Package)** | `CyberTrace-1.0.0.deb` | Debian/Ubuntu `.deb` package with desktop launcher |
+| **Checksums** | `SHA256SUMS.txt` | Verify installer integrity before running |
+
+> **Unsigned Installer Notice**: Release packages are currently **unsigned** (no Authenticode or GPG certificate is configured). On Windows, SmartScreen may show *"Windows protected your PC"* — click **More info -> Run anyway** after verifying the `SHA256SUMS.txt` hash.
+
+Detailed instructions: [docs/INSTALLATION.md](docs/INSTALLATION.md)
+
+## Database Setup (PostgreSQL 16+)
+
+**CyberTrace Desktop does not bundle a PostgreSQL database server.** You must provide a reachable PostgreSQL 16+ instance (local installation, Docker via `docker-compose.yml`, or hosted Cloud SQL).
+
+1. Start PostgreSQL (example using Docker Compose for local development):
    ```bash
    cp .env.example .env
+   # Set SQL_DB_NAME, SQL_USER, SQL_PASSWORD in .env
+   docker compose up -d postgres
    ```
-
-   Configure `SQL_HOST`, `SQL_PORT`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`, and optionally `GEMINI_API_KEY` (server-side AI secret).
-
-2. **Install dependencies & push PostgreSQL schema**:
-
+2. Initialize the baseline schema on a new database:
    ```bash
-   npm install
    npx drizzle-kit push --config=src/db/drizzle.config.ts
    ```
+   *(Or apply `drizzle/0000_initial_schema.sql` with `psql`.)*
+3. Configure connection parameters (`SQL_HOST`, `SQL_PORT`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`, optional `SQL_SSL`) via `.env` (web/dev) or the Desktop Setup Wizard.
 
-3. **Build & run web mode**:
+## AI Provider Configuration (`GEMINI_API_KEY`)
 
-   ```bash
-   npm run build
-   npm start
-   ```
+- The AI Copilot runs exclusively server-side (`server/assistant.js`) using `@google/genai` (`store: false`).
+- Provide `GEMINI_API_KEY` via your host environment or `.env` file (`GEMINI_API_KEY=...`). **Never** hardcode keys or store API secrets in the repository or frontend bundles.
+- All forensic case, evidence, custody, export, and audit features continue working if `GEMINI_API_KEY` is omitted.
 
-   During frontend development (`npm --workspace=frontend run dev` on port `5173`), `/api` and `/health` proxy cleanly to `http://127.0.0.1:3000`.
+## First-Launch Desktop Guide
 
-## Desktop Packaging & Releases
+1. Open **CyberTrace** from your Windows Start Menu/Desktop shortcut or Linux launcher/AppImage.
+2. **Step 1 (System & Runtime)**: Confirms writable user-data directory, OS keychain availability, and bundled UI assets.
+3. **Step 2 (Backend Service)**: Confirms the local loopback Express API on `127.0.0.1` (ephemeral port `0`, protected by a per-launch desktop token).
+4. **Step 3 (PostgreSQL)**: Enter `SQL_HOST`, `SQL_PORT`, database name, user, password, and SSL setting, then click **Test Connection** and **Save & Restart**.
+5. **Step 4 (Auth & AI Copilot)**: Reviews Firebase authentication config and whether `GEMINI_API_KEY` is detected in the environment.
+6. **Step 5 (Ready)**: Opens the workspace and signs in via Firebase Google Authentication.
 
-- **Unpacked Linux Desktop Build Check**: `npm run dist:dir`
-- **Linux Installers (`AppImage` & `.deb`)**: `npm run dist:linux`
-- **Windows 10/11 Installer (`NSIS .exe`, run on Windows)**: `npm run dist:win`
-- Automated cross-platform CI builds & `SHA256SUMS.txt` generation live in `.github/workflows/desktop-release.yml`.
+## Developer Setup
 
-See:
-- [Installation Guide](docs/INSTALLATION.md)
-- [Investigator User Guide](docs/USER_GUIDE.md)
-- [Changelog](CHANGELOG.md)
+Requires **Node.js 22+** and **Bun 1.x** (matching `bun.lock`):
 
-## Health, Testing & Verification
+```bash
+cp .env.example .env
+bun install --frozen-lockfile
+npx drizzle-kit push --config=src/db/drizzle.config.ts
+npm run build
+npm start
+```
 
-- **Liveness**: `GET /health` returns `{ "status": "ok" }`.
-- **Database Readiness**: `GET /health/ready` probes PostgreSQL and returns `200` or `503`.
-- **Backend, AI, Desktop & Security Tests**: `npm test`
-- **Frontend UI Tests (Vitest)**: `npm run test:ui`
-- **Typecheck & Lint**: `npm run typecheck && npm run typecheck:desktop && npm run lint`
+Development servers (Vite on `5173` proxying `/api` and `/health` to Express on `3000`):
 
-## Safe Schema Migrations & Rollback
+```bash
+npm run dev
+npm --workspace=frontend run dev
+```
 
-Before running schema changes on a populated PostgreSQL database:
+## Testing & Verification Commands
 
-1. Take a logical backup first (`pg_dump -Fc`).
-2. Generate and inspect SQL diffs (`npx drizzle-kit generate --config=src/db/drizzle.config.ts`).
-3. Restore from your pre-migration dump (`pg_restore --clean --if-exists`) if rollback is required.
+- Type checks: `npm run typecheck && npm run typecheck:desktop`
+- Syntax lint: `npm run lint`
+- Backend, security, AI & desktop runtime tests: `npm test`
+- Frontend UI tests (Vitest): `npm run test:ui`
 
+## Release Build & GitHub Actions
+
+- **Local Unpacked Linux Verification**: `npm run dist:dir`
+- **Local Linux Installers (`AppImage` & `.deb`)**: `npm run dist:linux`
+- **Local Windows Installer (`CyberTrace-Setup-1.0.0.exe`, run on Windows)**: `npm run dist:win`
+- **Automated CI Releases**: `.github/workflows/release.yml` runs on `v*` tag pushes and manual `workflow_dispatch`, verifying all checks before building Linux packages (`ubuntu-latest`), Windows NSIS `.exe` (`windows-latest`), generating `SHA256SUMS.txt`, and publishing the GitHub Release.
+
+## Troubleshooting
+
+- **Database readiness `503` / Wizard shows offline**: Verify PostgreSQL is running, `SQL_HOST` / `SQL_PORT` / credentials are accurate, firewall allows connections, and schema tables exist (`drizzle/0000_initial_schema.sql`).
+- **Linux AppImage fails with sandbox/user-namespace error**: Run `./CyberTrace-1.0.0.AppImage --no-sandbox` or enable unprivileged user namespaces on your Linux distribution.
+- **Desktop runtime logs**:
+  - Windows: `%APPDATA%\CyberTrace\logs\backend.log`
+  - Linux: `~/.config/CyberTrace/logs/backend.log`
+- **Re-run Setup Wizard**: Open **Settings** inside CyberTrace Desktop and select **Re-open Setup Wizard**, or use the Electron **Help / View** diagnostics options.

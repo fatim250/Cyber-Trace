@@ -1,0 +1,259 @@
+name: CyberTrace Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Release version label for workflow summary (matches package.json version)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Typecheck, Lint, Build & Automated Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install store
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck backend & shared modules
+        run: npm run typecheck
+
+      - name: Typecheck Electron desktop runtime
+        run: npm run typecheck:desktop
+
+      - name: Lint server & service scripts
+        run: npm run lint
+
+      - name: Run backend, security, AI & desktop runtime tests
+        run: npm test
+
+      - name: Run frontend Vitest UI suite
+        run: npm run test:ui
+
+      - name: Verify production builds
+        run: npm run build
+
+  build-linux:
+    name: Package Linux (AppImage & deb)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun & Electron Builder downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bun/install/cache
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ${{ runner.os }}-electron-${{ hashFiles('bun.lock', 'electron-builder.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build CyberTrace Linux packages (AppImage & deb)
+        run: npm run dist:linux
+
+      - name: Verify Linux installer outputs
+        run: |
+          ls -lh release/
+          test -f release/CyberTrace-*.AppImage
+          test -f release/CyberTrace-*.deb
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cybertrace-linux-packages
+          if-no-files-found: error
+          path: |
+            release/*.AppImage
+            release/*.deb
+
+  build-windows:
+    name: Package Windows (NSIS Setup .exe)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun & Electron Builder downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.USERPROFILE }}/.bun/install/cache
+            ${{ env.LOCALAPPDATA }}/electron/Cache
+            ${{ env.LOCALAPPDATA }}/electron-builder/Cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('bun.lock', 'electron-builder.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build CyberTrace Windows NSIS installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:win
+
+      - name: Verify Windows installer output
+        shell: pwsh
+        run: |
+          Get-ChildItem release\
+          $exe = Get-ChildItem release\CyberTrace-Setup-*.exe
+          if (-not $exe) { throw "Missing Windows NSIS installer CyberTrace-Setup-*.exe" }
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cybertrace-windows-installer
+          if-no-files-found: error
+          path: release/CyberTrace-Setup-*.exe
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+
+      - name: Assemble release bundle & SHA-256 checksums
+        run: |
+          mkdir -p final-release
+          cp dist-artifacts/cybertrace-linux-packages/* final-release/
+          cp dist-artifacts/cybertrace-windows-installer/* final-release/
+          (cd final-release && sha256sum * > SHA256SUMS.txt)
+          ls -lh final-release/
+          cat final-release/SHA256SUMS.txt
+
+      - name: Generate Release Notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.release_version }}"
+          fi
+          sed -e 's/^          //' -e "s/__VERSION__/${VERSION}/g" <<'EOF' > RELEASE_NOTES.md
+          # CyberTrace Desktop v__VERSION__
+
+          CyberTrace is an enterprise digital forensics and incident response (DFIR) desktop platform with multi-tenant PostgreSQL persistence, Firebase authentication, 4-tier RBAC, SHA-256 evidence chain-of-custody verification, investigation timelines, STIX 2.1 / MISP exports, printable forensic dossiers, and an optional Gemini Investigation Copilot.
+
+          ## Downloads & Verification
+
+          | Platform | Package | Target OS |
+          | --- | --- | --- |
+          | Windows (x64) | `CyberTrace-Setup-__VERSION__.exe` | Windows 10 / 11 (64-bit) |
+          | Linux (x64) Portable | `CyberTrace-__VERSION__.AppImage` | Ubuntu, Debian, Fedora, Arch (x86_64) |
+          | Linux (x64) Package | `CyberTrace-__VERSION__.deb` | Debian / Ubuntu (x86_64) |
+          | Checksums | `SHA256SUMS.txt` | Verify integrity before installing |
+
+          Verify checksums after downloading:
+          - **Linux**: `sha256sum -c SHA256SUMS.txt --ignore-missing`
+          - **Windows PowerShell**: `Get-FileHash .\CyberTrace-Setup-__VERSION__.exe -Algorithm SHA256`
+
+          ## Installation Instructions
+
+          ### Windows 10 / 11
+          1. Run `CyberTrace-Setup-__VERSION__.exe` and select your installation directory (default per-user install).
+          2. Launch **CyberTrace** from the Start Menu or Desktop shortcut.
+          3. Upgrading or uninstalling preserves `%APPDATA%\CyberTrace` configuration and encrypted database credentials.
+
+          ### Linux
+          - **AppImage**: `chmod +x CyberTrace-__VERSION__.AppImage && ./CyberTrace-__VERSION__.AppImage`
+          - **Debian / Ubuntu**: `sudo apt install ./CyberTrace-__VERSION__.deb && cybertrace`
+
+          ## System & Database Requirements
+
+          - **Important**: CyberTrace Desktop **does not bundle a PostgreSQL database server**. You must connect it to an accessible **PostgreSQL 16+** instance (local PostgreSQL, Docker PostgreSQL via `docker-compose.yml`, or hosted Cloud SQL).
+          - Initialize the schema once on a fresh database using `drizzle/0000_initial_schema.sql` (or `npx drizzle-kit push --config=src/db/drizzle.config.ts`).
+          - **RAM / Disk**: 4 GB RAM minimum (8 GB recommended); 500 MB free disk space.
+
+          ## First-Launch Configuration
+
+          On first launch, CyberTrace opens an automatic **5-Step Setup Wizard**:
+          1. **System & Runtime**: Verifies writable user-data directory, OS keychain storage, and bundled frontend assets.
+          2. **Backend Service**: Confirms the managed loopback Express service on `127.0.0.1`.
+          3. **PostgreSQL**: Enter host, port, database name, username, password, and SSL mode, then click **Test Connection** and **Save & Restart**.
+          4. **Auth & AI Copilot**: Reviews Firebase authentication status and optional `GEMINI_API_KEY` environment readiness.
+          5. **Ready**: Opens the CyberTrace forensic workspace.
+
+          ## Security Notes & Known Limitations
+
+          - **Unsigned Installers**: Release installers are currently **unsigned** (no Authenticode or GPG signing certificate configured). Windows SmartScreen may display *"Windows protected your PC"* — select **More info -> Run anyway** after verifying the `SHA256SUMS.txt` hash.
+          - **Secrets & Key Storage**: No database passwords or Gemini API keys are bundled in the installers. Saved PostgreSQL passwords are encrypted locally via OS `safeStorage` (DPAPI on Windows, Secret Service/keychain on Linux).
+          - **macOS**: Not supported or packaged in v__VERSION__.
+          - **AI Copilot**: Requires `GEMINI_API_KEY` in the host environment; all non-AI DFIR features operate normally without it.
+          EOF
+
+      - name: Upload combined checksummed release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cybertrace-release-bundle
+          if-no-files-found: error
+          path: |
+            final-release/*
+            RELEASE_NOTES.md
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: CyberTrace Desktop ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: final-release/*
