@@ -5,6 +5,7 @@
   },
   "include": [
     "server.ts",
+    "scripts/migrate.ts",
     "src/**/*.ts",
     "server/assistant.js",
     "server/tests/**/*.ts"

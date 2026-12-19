@@ -1,7 +1,7 @@
 {
   "name": "cybertrace",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "CyberTrace Digital Forensics & Incident Response Platform",
   "homepage": "https://github.com/fatim250/Cyber-Trace",
   "author": "CyberTrace Engineering",
@@ -20,7 +20,8 @@
     "typecheck": "tsc -p tsconfig.typecheck.json",
     "typecheck:desktop": "tsc -p desktop/tsconfig.json --noEmit",
     "start": "node server.ts",
-    "lint": "node --check server.ts && node --check src/app.ts && node --check src/db/index.ts && node --check src/db/schema.ts && node --check src/db/repository.ts && node --check src/middleware/auth.ts && node --check src/middleware/security.ts && node --check src/validation/schemas.ts && node --check src/auth/rbac.ts && node --check src/services/iocExport.ts && node --check server/assistant.js",
+    "db:migrate": "node scripts/migrate.ts",
+    "lint": "node --check server.ts && node --check scripts/migrate.ts && node --check src/app.ts && node --check src/db/index.ts && node --check src/db/schema.ts && node --check src/db/repository.ts && node --check src/middleware/auth.ts && node --check src/middleware/security.ts && node --check src/validation/schemas.ts && node --check src/auth/rbac.ts && node --check src/services/iocExport.ts && node --check server/assistant.js",
     "test": "node --test server/tests/*.test.ts",
     "test:ui": "vitest run --config frontend/vitest.config.js",
     "dist:dir": "npm run build && electron-builder --linux --dir",

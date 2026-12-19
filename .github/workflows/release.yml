@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       release_version:
-        description: "Explicit version to publish (must match package.json version, e.g. 1.0.0)"
+        description: "Explicit version to publish (must match package.json version, e.g. 1.0.1)"
         required: false
         type: string
         default: ""
@@ -276,7 +276,7 @@ jobs:
           ## System & Database Requirements
 
           - **Important**: CyberTrace Desktop **does not bundle a PostgreSQL database server**. You must connect it to an accessible **PostgreSQL 16+** instance (local PostgreSQL, Docker PostgreSQL via `docker-compose.yml`, or hosted Cloud SQL).
-          - Initialize the schema once on a fresh database using `drizzle/0000_initial_schema.sql` (or `npx drizzle-kit push --config=src/db/drizzle.config.ts`).
+          - Initialize or safely upgrade the schema using `npm run db:migrate` (applies `drizzle/0000_initial_schema.sql` and `drizzle/0001_integrity_and_append_only.sql` transactionally with append-only `UPDATE` protection on `custody_entries` and `audit_logs`).
           - **RAM / Disk**: 4 GB RAM minimum (8 GB recommended); 500 MB free disk space.
 
           ## First-Launch Configuration

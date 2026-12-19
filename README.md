@@ -1,4 +1,4 @@
-# CyberTrace (v1.0.0)
+# CyberTrace (v1.0.1)
 
 CyberTrace is a multi-tenant digital forensics and incident response (DFIR) platform available both as a **native Electron Desktop application (Windows 10/11 & Linux)** and a **browser-deployed web application** built with **TypeScript, Express, Drizzle ORM, PostgreSQL**, **Firebase Google Authentication**, **React 19 + Vite**, and a server-side **Gemini Investigation Copilot**.
 
@@ -9,7 +9,7 @@ CyberTrace is a multi-tenant digital forensics and incident response (DFIR) plat
 - **Forensic Timelines, Findings & Threat Intel Exports**: Event timeline correlation, severity/IOC tracking, **STIX 2.1** bundle export, **MISP** event export, and printable forensic case dossiers.
 - **Team Governance & Audit Logs**: Member invitations (`email_verified` enforcement), role assignment, account suspension enforcement, and immutable security audit logs.
 - **AI Investigation Copilot**: Server-side Gemini Interactions API assistant supporting freeform forensic chat and 8 structured DFIR triage workflows (`case`, `evidence`, `timeline`, `ioc`, `finding`, `next_steps`, `report`, `logs`).
-- **Desktop Workspace & First-Launch Setup**: Hardened Electron shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, OS `safeStorage` credential encryption, managed loopback Express process, and a 5-step Setup Wizard).
+- **Desktop Workspace, Setup Wizard & Verified Updates**: Hardened Electron shell (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, OS `safeStorage` credential encryption, managed loopback Express process, 5-step Setup Wizard, and an in-app GitHub Releases updater with SHA-256 verification and explicit install confirmation).
 
 ## UI Modules & Workspace Navigation
 
@@ -20,13 +20,13 @@ CyberTrace is a multi-tenant digital forensics and incident response (DFIR) plat
 
 ## Desktop Installation (Windows & Linux)
 
-Download the release package for your operating system from **GitHub Releases** (`v1.0.0`):
+Download the release package for your operating system from **GitHub Releases** (`v1.0.1`):
 
 | Platform | File | Notes |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | `CyberTrace-Setup-1.0.0.exe` | NSIS installer (Start Menu & Desktop shortcuts; preserves `%APPDATA%\CyberTrace` on upgrade/uninstall) |
-| **Linux (x64 Portable)** | `CyberTrace-1.0.0.AppImage` | Single portable executable (`chmod +x` and run) |
-| **Linux (x64 Package)** | `CyberTrace-1.0.0.deb` | Debian/Ubuntu `.deb` package with desktop launcher |
+| **Windows 10/11 (x64)** | `CyberTrace-Setup-1.0.1.exe` | NSIS installer (Start Menu & Desktop shortcuts; preserves `%APPDATA%\CyberTrace` on upgrade/uninstall) |
+| **Linux (x64 Portable)** | `CyberTrace-1.0.1.AppImage` | Single portable executable (`chmod +x` and run) |
+| **Linux (x64 Package)** | `CyberTrace-1.0.1.deb` | Debian/Ubuntu `.deb` package with desktop launcher |
 | **Checksums** | `SHA256SUMS.txt` | Verify installer integrity before running |
 
 > **Unsigned Installer Notice**: Release packages are currently **unsigned** (no Authenticode or GPG certificate is configured). On Windows, SmartScreen may show *"Windows protected your PC"* — click **More info -> Run anyway** after verifying the `SHA256SUMS.txt` hash.
@@ -43,11 +43,11 @@ Detailed instructions: [docs/INSTALLATION.md](docs/INSTALLATION.md)
    # Set SQL_DB_NAME, SQL_USER, SQL_PASSWORD in .env
    docker compose up -d postgres
    ```
-2. Initialize the baseline schema on a new database:
+2. Initialize or upgrade the schema safely (never drops or resets existing records):
    ```bash
-   npx drizzle-kit push --config=src/db/drizzle.config.ts
+   npm run db:migrate
    ```
-   *(Or apply `drizzle/0000_initial_schema.sql` with `psql`.)*
+   *(Runs `drizzle/0000_initial_schema.sql` and `drizzle/0001_integrity_and_append_only.sql` transactionally, tracks applied checksums in `_cybertrace_migrations`, adopts pre-existing baseline schemas safely, and installs append-only `UPDATE` protection triggers on `custody_entries` and `audit_logs`.)*
 3. Configure connection parameters (`SQL_HOST`, `SQL_PORT`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`, optional `SQL_SSL`) via `.env` (web/dev) or the Desktop Setup Wizard.
 
 ## AI Provider Configuration (`GEMINI_API_KEY`)
@@ -72,7 +72,7 @@ Requires **Node.js 22+** and **Bun 1.x** (matching `bun.lock`):
 ```bash
 cp .env.example .env
 bun install --frozen-lockfile
-npx drizzle-kit push --config=src/db/drizzle.config.ts
+npm run db:migrate
 npm run build
 npm start
 ```
@@ -95,13 +95,13 @@ npm --workspace=frontend run dev
 
 - **Local Unpacked Linux Verification**: `npm run dist:dir`
 - **Local Linux Installers (`AppImage` & `.deb`)**: `npm run dist:linux`
-- **Local Windows Installer (`CyberTrace-Setup-1.0.0.exe`, run on Windows)**: `npm run dist:win`
+- **Local Windows Installer (`CyberTrace-Setup-1.0.1.exe`, run on Windows)**: `npm run dist:win`
 - **Automated CI Releases**: `.github/workflows/release.yml` runs on `v*` tag pushes and manual `workflow_dispatch`, verifying all checks before building Linux packages (`ubuntu-latest`), Windows NSIS `.exe` (`windows-latest`), generating `SHA256SUMS.txt`, and publishing the GitHub Release.
 
 ## Troubleshooting
 
-- **Database readiness `503` / Wizard shows offline**: Verify PostgreSQL is running, `SQL_HOST` / `SQL_PORT` / credentials are accurate, firewall allows connections, and schema tables exist (`drizzle/0000_initial_schema.sql`).
-- **Linux AppImage fails with sandbox/user-namespace error**: Run `./CyberTrace-1.0.0.AppImage --no-sandbox` or enable unprivileged user namespaces on your Linux distribution.
+- **Database readiness `503` / Wizard shows offline**: Verify PostgreSQL is running, `SQL_HOST` / `SQL_PORT` / credentials are accurate, firewall allows connections, and migrations have been applied (`npm run db:migrate`).
+- **Linux AppImage fails with sandbox/user-namespace error**: Run `./CyberTrace-1.0.1.AppImage --no-sandbox` or enable unprivileged user namespaces on your Linux distribution.
 - **Desktop runtime logs**:
   - Windows: `%APPDATA%\CyberTrace\logs\backend.log`
   - Linux: `~/.config/CyberTrace/logs/backend.log`

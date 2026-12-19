@@ -34,6 +34,7 @@ import {
 import { BackendManager } from "./services/backendManager.js";
 import { DesktopConfigStore, type DesktopDatabaseConfig } from "./services/configStore.js";
 import { probePostgresConnection } from "./services/dbProbe.js";
+import { DesktopUpdater } from "./services/updater.js";
 import { loadWindowState, saveWindowState } from "./windowState.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -138,6 +139,7 @@ let activeBackendPort: number | null = null;
 let isQuitting = false;
 let configStore: DesktopConfigStore | null = null;
 let backendManager: BackendManager | null = null;
+let desktopUpdater: DesktopUpdater | null = null;
 
 let currentStatus: DesktopStatusPayload = {
   phase: "starting",
@@ -183,6 +185,59 @@ function getBackendManager(): BackendManager {
     });
   }
   return backendManager;
+}
+
+function getDesktopUpdater(): DesktopUpdater {
+  if (!desktopUpdater) {
+    desktopUpdater = new DesktopUpdater({
+      currentVersion: app.getVersion(),
+      userDataDir: app.getPath("userData"),
+      platform: process.platform,
+      arch: process.arch,
+      onProgress: (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("cybertrace:update-progress", progress);
+        }
+      },
+      openInstaller: async (filePath, format) => {
+        if (process.platform === "win32" && format === "exe") {
+          const openErr = await shell.openPath(filePath);
+          if (openErr) {
+            shell.showItemInFolder(filePath);
+            return {
+              ok: false,
+              launched: false,
+              filePath,
+              format,
+              error: openErr,
+              message: `Could not launch installer automatically (${openErr}). File revealed in folder.`,
+            };
+          }
+          return {
+            ok: true,
+            launched: true,
+            filePath,
+            format,
+            message: "Installer launched. Close CyberTrace if prompted by Windows Setup.",
+          };
+        }
+
+        // Linux: avoid silent privilege escalation; reveal verified package for manual install/launch
+        shell.showItemInFolder(filePath);
+        return {
+          ok: true,
+          launched: false,
+          filePath,
+          format,
+          message:
+            format === "deb"
+              ? `Verified .deb package revealed. Install with: sudo apt install "${filePath}"`
+              : `Verified AppImage revealed and marked executable. Run "${filePath}" to launch the new version.`,
+        };
+      },
+    });
+  }
+  return desktopUpdater;
 }
 
 function broadcastStatus(next: DesktopStatusPayload) {
@@ -609,6 +664,34 @@ function registerIpcHandlers() {
     const store = getConfigStore();
     store.markOnboardingCompleted(false);
     return { ok: true };
+  });
+
+  ipcMain.handle("cybertrace:check-for-updates", async (event) => {
+    assertTrustedIpcSender(event);
+    return getDesktopUpdater().checkForUpdates();
+  });
+
+  ipcMain.handle("cybertrace:download-update", async (event, rawOptions?: unknown) => {
+    assertTrustedIpcSender(event);
+    const opts =
+      rawOptions && typeof rawOptions === "object"
+        ? (rawOptions as { preferredFormat?: unknown })
+        : {};
+    const preferredFormat =
+      opts.preferredFormat === "AppImage" || opts.preferredFormat === "deb"
+        ? opts.preferredFormat
+        : undefined;
+    return getDesktopUpdater().downloadUpdate({ preferredFormat });
+  });
+
+  ipcMain.handle("cybertrace:cancel-update-download", async (event) => {
+    assertTrustedIpcSender(event);
+    return getDesktopUpdater().cancelDownload();
+  });
+
+  ipcMain.handle("cybertrace:install-update", async (event, rawConfirmed: unknown) => {
+    assertTrustedIpcSender(event);
+    return getDesktopUpdater().installVerifiedUpdate(rawConfirmed === true);
   });
 }
 

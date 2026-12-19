@@ -346,4 +346,121 @@ describe("CyberTrace Frontend UI Suite", () => {
       expect(screen.getByRole("button", { name: /Export Markdown/i })).toBeEnabled();
     });
   });
+
+  it("renders Software Updates in desktop SettingsPage with SHA-256 check and two-step install confirmation", async () => {
+    const checkForUpdates = vi.fn(async () => ({
+      ok: true,
+      currentVersion: "1.0.1",
+      latestVersion: "1.0.2",
+      updateAvailable: true,
+      downgradeBlocked: false,
+      releaseName: "CyberTrace Desktop v1.0.2",
+      releaseNotes: "Security hardening and updater refinements.",
+      releaseUrl: "https://github.com/fatim250/Cyber-Trace/releases/tag/v1.0.2",
+      platform: "linux",
+      arch: "x64",
+      selectedAsset: {
+        name: "CyberTrace-1.0.2.AppImage",
+        size: 180000000,
+        downloadUrl: "https://github.com/fatim250/Cyber-Trace/releases/download/v1.0.2/CyberTrace-1.0.2.AppImage",
+        format: "AppImage",
+      },
+      availableAssets: [
+        {
+          name: "CyberTrace-1.0.2.AppImage",
+          size: 180000000,
+          downloadUrl: "https://github.com/fatim250/Cyber-Trace/releases/download/v1.0.2/CyberTrace-1.0.2.AppImage",
+          format: "AppImage",
+        },
+        {
+          name: "CyberTrace-1.0.2.deb",
+          size: 170000000,
+          downloadUrl: "https://github.com/fatim250/Cyber-Trace/releases/download/v1.0.2/CyberTrace-1.0.2.deb",
+          format: "deb",
+        },
+      ],
+      checksumsAvailable: true,
+      checkedAt: "2026-12-19T12:00:00.000Z",
+      message: "CyberTrace 1.0.2 is available for download with SHA-256 verification.",
+    }));
+
+    const downloadUpdate = vi.fn(async () => ({
+      ok: true,
+      verified: true,
+      version: "1.0.2",
+      fileName: "CyberTrace-1.0.2.AppImage",
+      filePath: "/home/user/.config/CyberTrace/updates/CyberTrace-1.0.2.AppImage",
+      sha256: "a".repeat(64),
+      format: "AppImage",
+      message: "Downloaded and verified CyberTrace-1.0.2.AppImage (SHA-256 matched).",
+    }));
+
+    const installUpdate = vi.fn(async () => ({
+      ok: true,
+      launched: false,
+      filePath: "/home/user/.config/CyberTrace/updates/CyberTrace-1.0.2.AppImage",
+      format: "AppImage",
+      message: "Verified AppImage revealed and marked executable.",
+    }));
+
+    window.cybertraceDesktop = {
+      isDesktop: true,
+      platform: "linux",
+      arch: "x64",
+      getRuntimeInfo: vi.fn(async () => ({
+        appName: "CyberTrace",
+        appVersion: "1.0.1",
+        platform: "linux",
+        arch: "x64",
+        backendStatus: { phase: "ready", backendPort: 45123, databaseReady: true },
+      })),
+      getOnboardingState: vi.fn(async () => ({
+        database: { host: "127.0.0.1", port: 5432, database: "cybertrace", ssl: false },
+        systemChecks: { safeStorageAvailable: true },
+        backendStatus: { phase: "ready", backendPort: 45123, databaseReady: true },
+      })),
+      checkForUpdates,
+      downloadUpdate,
+      cancelUpdateDownload: vi.fn(async () => ({ ok: true })),
+      installUpdate,
+      onUpdateProgress: vi.fn(() => () => {}),
+    };
+
+    render(
+      <MemoryRouter>
+        <AssistantProvider>
+          <SettingsPage />
+        </AssistantProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Check for Updates/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
+    await waitFor(() => {
+      expect(checkForUpdates).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Security hardening and updater refinements/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Download Verified Update/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Download Verified Update/i }));
+    await waitFor(() => {
+      expect(downloadUpdate).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("a".repeat(64))).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Install Verified Update/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Install Verified Update/i }));
+    expect(installUpdate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Install v1\.0\.2/i }));
+    await waitFor(() => {
+      expect(installUpdate).toHaveBeenCalledWith(true);
+      expect(screen.getByText(/Verified AppImage revealed/i)).toBeInTheDocument();
+    });
+
+    delete window.cybertraceDesktop;
+  });
 });

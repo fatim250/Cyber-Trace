@@ -84,6 +84,64 @@ export interface DesktopOnboardingState {
   backendStatus: DesktopStatusPayload;
 }
 
+export interface DesktopUpdateAssetInfo {
+  name: string;
+  size: number;
+  downloadUrl: string;
+  format: "exe" | "AppImage" | "deb";
+}
+
+export interface DesktopUpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  downgradeBlocked: boolean;
+  releaseName: string | null;
+  releaseNotes: string;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  platform: NodeJS.Platform;
+  arch: string;
+  selectedAsset: DesktopUpdateAssetInfo | null;
+  availableAssets: DesktopUpdateAssetInfo[];
+  checksumsAvailable: boolean;
+  checkedAt: string;
+  error?: string;
+  message: string;
+}
+
+export interface DesktopUpdateProgressPayload {
+  phase: "downloading" | "verifying" | "verified" | "cancelled" | "error";
+  fileName: string | null;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface DesktopUpdateDownloadResult {
+  ok: boolean;
+  verified: boolean;
+  cancelled?: boolean;
+  version?: string;
+  fileName?: string;
+  filePath?: string;
+  sha256?: string;
+  format?: "exe" | "AppImage" | "deb";
+  error?: string;
+  message: string;
+}
+
+export interface DesktopUpdateInstallResult {
+  ok: boolean;
+  launched?: boolean;
+  filePath?: string;
+  format?: "exe" | "AppImage" | "deb";
+  error?: string;
+  message: string;
+}
+
 const cybertraceDesktopApi = Object.freeze({
   isDesktop: true,
   platform: process.platform,
@@ -126,6 +184,30 @@ const cybertraceDesktopApi = Object.freeze({
   },
   reopenOnboarding(): Promise<{ ok: boolean }> {
     return ipcRenderer.invoke("cybertrace:reopen-onboarding");
+  },
+  checkForUpdates(): Promise<DesktopUpdateCheckResult> {
+    return ipcRenderer.invoke("cybertrace:check-for-updates");
+  },
+  downloadUpdate(options?: { preferredFormat?: "AppImage" | "deb" }): Promise<DesktopUpdateDownloadResult> {
+    return ipcRenderer.invoke("cybertrace:download-update", options);
+  },
+  cancelUpdateDownload(): Promise<{ ok: boolean }> {
+    return ipcRenderer.invoke("cybertrace:cancel-update-download");
+  },
+  installUpdate(confirmed: boolean): Promise<DesktopUpdateInstallResult> {
+    return ipcRenderer.invoke("cybertrace:install-update", confirmed);
+  },
+  onUpdateProgress(listener: (payload: DesktopUpdateProgressPayload) => void): () => void {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const wrapped = (_event: IpcRendererEvent, payload: DesktopUpdateProgressPayload) => {
+      listener(payload);
+    };
+    ipcRenderer.on("cybertrace:update-progress", wrapped);
+    return () => {
+      ipcRenderer.removeListener("cybertrace:update-progress", wrapped);
+    };
   },
   onStatusChange(listener: (payload: DesktopStatusPayload) => void): () => void {
     if (typeof listener !== "function") {

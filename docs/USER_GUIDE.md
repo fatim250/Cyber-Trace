@@ -1,4 +1,4 @@
-# CyberTrace v1.0.0 — Investigator User Guide
+# CyberTrace v1.0.1 — Investigator User Guide
 
 ## 1. First-Launch Setup (Desktop)
 
@@ -32,3 +32,12 @@ Open the **AI Assistant** drawer from any screen or navigate to `/assistant` for
 - **Interactive Chat**: Streams responses grounded strictly in active case telemetry and optional attached logs, displaying the active Gemini model (or fallback model if primary rate-limits).
 - **Structured Triage (8 Workflows)**: Choose **Case Triage**, **Evidence Audit**, **Timeline Review**, **IOC Correlation**, **Draft Finding**, **Next Steps**, **Report Draft**, or **Raw Log Triage** to generate structured findings (`confirmedFacts`, `gapsAndAssumptions`, `extractedIocs`, `recommendedNextSteps`) and save them directly to the case timeline.
 - **Connection Test**: Run **Test AI Connection** inside **Settings** to verify model availability and latency.
+- **Read-Only Advisory Boundary**: The AI Copilot (`Google Gemini`) can analyze cases, evidence, timelines, and logs, but it never modifies database records, evidence hashes, or custody entries directly. Human analysts explicitly approve and save any drafted findings.
+
+## 5. Desktop Software Updates
+
+In CyberTrace Desktop, open **Settings -> Software Updates**:
+1. Click **Check for Updates** to query the official GitHub Releases feed (`fatim250/Cyber-Trace`).
+2. If a newer version is available (downgrades are blocked automatically), review the release notes and choose your installer format on Linux (`AppImage` or `.deb`).
+3. Click **Download Verified Update**. CyberTrace downloads both the installer and `SHA256SUMS.txt`, verifying the file digest before keeping it on disk.
+4. Click **Install Verified Update**, then confirm to launch (Windows) or reveal the verified package (Linux) with a final integrity check.

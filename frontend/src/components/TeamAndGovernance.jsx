@@ -690,6 +690,13 @@ export function SettingsPage() {
   const [desktopBusy, setDesktopBusy] = useState("");
   const [dbProbe, setDbProbe] = useState(null);
 
+  const [updateCheck, setUpdateCheck] = useState(null);
+  const [updateFormat, setUpdateFormat] = useState("");
+  const [updateProgress, setUpdateProgress] = useState(null);
+  const [updateDownload, setUpdateDownload] = useState(null);
+  const [updateInstallStatus, setUpdateInstallStatus] = useState(null);
+  const [confirmInstall, setConfirmInstall] = useState(false);
+
   const [orgName, setOrgName] = useState(profile?.organizationName || "");
   const [prefs, setPrefs] = useState(() => getWorkspacePrefs());
   const [savedNotice, setSavedNotice] = useState("");
@@ -720,6 +727,82 @@ export function SettingsPage() {
   useEffect(() => {
     loadSettingsData();
   }, [loadSettingsData]);
+
+  useEffect(() => {
+    if (!desktopApi?.onUpdateProgress) return undefined;
+    return desktopApi.onUpdateProgress((payload) => {
+      setUpdateProgress(payload);
+    });
+  }, [desktopApi]);
+
+  const handleCheckForUpdates = async () => {
+    if (!desktopApi?.checkForUpdates) return;
+    setDesktopBusy("check-update");
+    setUpdateInstallStatus(null);
+    setConfirmInstall(false);
+    setError("");
+    try {
+      const res = await desktopApi.checkForUpdates();
+      setUpdateCheck(res);
+      if (res?.selectedAsset?.format) {
+        setUpdateFormat(res.selectedAsset.format);
+      }
+      if (!res?.ok) {
+        setError(res?.message || "Could not check for updates.");
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not check for updates.");
+    } finally {
+      setDesktopBusy("");
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!desktopApi?.downloadUpdate) return;
+    setDesktopBusy("download-update");
+    setUpdateDownload(null);
+    setUpdateInstallStatus(null);
+    setConfirmInstall(false);
+    setError("");
+    try {
+      const options =
+        updateFormat === "AppImage" || updateFormat === "deb"
+          ? { preferredFormat: updateFormat }
+          : undefined;
+      const res = await desktopApi.downloadUpdate(options);
+      setUpdateDownload(res);
+      if (!res?.ok && !res?.cancelled) {
+        setError(res?.message || "Update download failed.");
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Update download failed.");
+    } finally {
+      setDesktopBusy("");
+    }
+  };
+
+  const handleCancelUpdateDownload = async () => {
+    if (!desktopApi?.cancelUpdateDownload) return;
+    await desktopApi.cancelUpdateDownload();
+  };
+
+  const handleInstallVerifiedUpdate = async () => {
+    if (!desktopApi?.installUpdate) return;
+    setDesktopBusy("install-update");
+    setConfirmInstall(false);
+    setError("");
+    try {
+      const res = await desktopApi.installUpdate(true);
+      setUpdateInstallStatus(res);
+      if (!res?.ok) {
+        setError(res?.message || "Could not launch verified update.");
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not launch verified update.");
+    } finally {
+      setDesktopBusy("");
+    }
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -871,6 +954,7 @@ export function SettingsPage() {
           </div>
 
           <dl className="case-detail-list">
+            <div><dt>Provider</dt><dd>{aiStatus?.provider || "Google Gemini"}</dd></div>
             <div><dt>Primary Model</dt><dd className="mono-cell">{aiStatus?.primaryModel || aiStatus?.model || "gemini-4-hydrogen"}</dd></div>
             <div><dt>Fallback Model</dt><dd className="mono-cell">{aiStatus?.fallbackModel || "gemini-3.5-flash-lite"}</dd></div>
             <div><dt>Requests / Fallbacks</dt><dd className="tabular-nums">{aiStatus?.diagnostics?.requestCount ?? 0} / {aiStatus?.diagnostics?.fallbackCount ?? 0}</dd></div>
@@ -921,7 +1005,7 @@ export function SettingsPage() {
               <div>
                 <dt>Application Version</dt>
                 <dd className="mono-cell">
-                  {desktopInfo?.appVersion || "1.0.0"} ({desktopInfo?.platform || desktopApi.platform} / {desktopInfo?.arch || desktopApi.arch})
+                  {desktopInfo?.appVersion || "1.0.1"} ({desktopInfo?.platform || desktopApi.platform} / {desktopInfo?.arch || desktopApi.arch})
                 </dd>
               </div>
               <div>
@@ -989,6 +1073,200 @@ export function SettingsPage() {
               >
                 Run Setup Wizard
               </button>
+            </div>
+          </section>
+        )}
+
+        {desktopApi?.checkForUpdates && (
+          <section className="panel settings-ai-card" aria-label="Software Updates">
+            <div className="case-list-toolbar">
+              <div>
+                <h2>Software Updates</h2>
+                <p>Check official GitHub Releases for newer CyberTrace Desktop builds and verify SHA-256 checksums before installing.</p>
+              </div>
+              {updateCheck && (
+                <span
+                  className={`ai-conn-meta ${
+                    updateDownload?.verified
+                      ? "is-ready"
+                      : updateCheck.updateAvailable
+                        ? "is-ready"
+                        : "is-offline"
+                  }`}
+                >
+                  {updateDownload?.verified
+                    ? "Verified Ready"
+                    : updateCheck.updateAvailable
+                      ? `v${updateCheck.latestVersion} Available`
+                      : updateCheck.downgradeBlocked
+                        ? "Newer Local Build"
+                        : updateCheck.ok
+                          ? "Up to Date"
+                          : "Check Failed"}
+                </span>
+              )}
+            </div>
+
+            <dl className="case-detail-list">
+              <div>
+                <dt>Current Version</dt>
+                <dd className="mono-cell">{updateCheck?.currentVersion || desktopInfo?.appVersion || "1.0.1"}</dd>
+              </div>
+              <div>
+                <dt>Latest Release</dt>
+                <dd className="mono-cell">{updateCheck?.latestVersion || "Not checked"}</dd>
+              </div>
+              <div>
+                <dt>Target Package</dt>
+                <dd className="mono-cell">
+                  {updateCheck?.selectedAsset?.name || (updateCheck?.ok ? "None required" : "—")}
+                </dd>
+              </div>
+              <div>
+                <dt>Checksum Source</dt>
+                <dd>{updateCheck ? (updateCheck.checksumsAvailable ? "SHA256SUMS.txt present" : "Unavailable") : "GitHub Releases"}</dd>
+              </div>
+            </dl>
+
+            {updateCheck?.message && (
+              <div
+                className={`wizard-probe-box${updateCheck.ok ? "" : " is-fail"}`}
+                role="status"
+              >
+                <strong>{updateCheck.releaseName || "Update Check"}</strong>
+                <p>{updateCheck.message}</p>
+              </div>
+            )}
+
+            {updateCheck?.updateAvailable && updateCheck.releaseNotes && (
+              <div className="wizard-probe-box">
+                <strong>Release Notes (v{updateCheck.latestVersion})</strong>
+                <pre className="mono-input">{updateCheck.releaseNotes.slice(0, 2000)}</pre>
+              </div>
+            )}
+
+            {updateCheck?.updateAvailable && updateCheck.availableAssets?.length > 1 && (
+              <label>
+                <span>Linux installer format</span>
+                <select
+                  value={updateFormat || updateCheck.selectedAsset?.format || "AppImage"}
+                  onChange={(e) => setUpdateFormat(e.target.value)}
+                  disabled={desktopBusy === "download-update"}
+                >
+                  {updateCheck.availableAssets.map((asset) => (
+                    <option key={asset.name} value={asset.format}>
+                      {asset.format} — {asset.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {updateProgress && (
+              <div className={`wizard-probe-box${updateProgress.phase === "error" ? " is-fail" : ""}`} role="status">
+                <strong>
+                  {updateProgress.phase === "verified"
+                    ? "SHA-256 Verified"
+                    : updateProgress.phase === "verifying"
+                      ? "Verifying Integrity"
+                      : updateProgress.phase === "downloading"
+                        ? `Downloading · ${updateProgress.percent}%`
+                        : updateProgress.phase === "cancelled"
+                          ? "Download Cancelled"
+                          : "Update Error"}
+                </strong>
+                <p>{updateProgress.message}</p>
+              </div>
+            )}
+
+            {updateDownload?.verified && (
+              <div className="wizard-probe-box" role="status">
+                <strong>Verified Digest ({updateDownload.fileName})</strong>
+                <p className="mono-cell">{updateDownload.sha256}</p>
+              </div>
+            )}
+
+            {updateInstallStatus && (
+              <div className={`wizard-probe-box${updateInstallStatus.ok ? "" : " is-fail"}`} role="status">
+                <strong>{updateInstallStatus.ok ? "Ready to Install" : "Install Failed"}</strong>
+                <p>{updateInstallStatus.message}</p>
+              </div>
+            )}
+
+            <div className="wizard-inline-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={desktopBusy === "check-update" || desktopBusy === "download-update"}
+                onClick={handleCheckForUpdates}
+              >
+                <Icon name="refresh" size={14} /> {desktopBusy === "check-update" ? "Checking…" : "Check for Updates"}
+              </button>
+
+              {updateCheck?.updateAvailable &&
+                updateCheck?.selectedAsset &&
+                updateCheck?.checksumsAvailable &&
+                desktopBusy !== "download-update" &&
+                !updateDownload?.verified && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={handleDownloadUpdate}
+                  >
+                    Download Verified Update
+                  </button>
+                )}
+
+              {desktopBusy === "download-update" && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={handleCancelUpdateDownload}
+                >
+                  Cancel Download
+                </button>
+              )}
+
+              {updateDownload?.verified && !confirmInstall && (
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={desktopBusy === "install-update"}
+                  onClick={() => setConfirmInstall(true)}
+                >
+                  Install Verified Update
+                </button>
+              )}
+
+              {updateDownload?.verified && confirmInstall && (
+                <>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={desktopBusy === "install-update"}
+                    onClick={handleInstallVerifiedUpdate}
+                  >
+                    Confirm & Install v{updateDownload.version}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => setConfirmInstall(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+
+              {updateCheck?.releaseUrl && desktopApi.openExternal && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => desktopApi.openExternal(updateCheck.releaseUrl)}
+                >
+                  View Release on GitHub
+                </button>
+              )}
             </div>
           </section>
         )}

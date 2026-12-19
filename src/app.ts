@@ -8,6 +8,7 @@ import {
   analyzeWithAssistant,
   formatGeminiError,
   getAssistantStatus,
+  neutralizeFenceTags,
   streamAssistantChat,
   testAssistantConnection,
 } from "../server/assistant.js";
@@ -774,7 +775,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       if (extraContext) {
-        contextText += `\n\n<untrusted_artifact_logs>\n${extraContext}\n</untrusted_artifact_logs>`;
+        contextText += `\n\n<untrusted_artifact_logs>\n${neutralizeFenceTags(extraContext)}\n</untrusted_artifact_logs>`;
       }
 
       let closed = false;
@@ -799,6 +800,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
         const {
           stream,
+          provider,
           model,
           primaryModel,
           fallbackUsed,
@@ -813,7 +815,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
         res.write(
           `data: ${JSON.stringify({
-            meta: { model, primaryModel, fallbackUsed, fallbackReason },
+            meta: { provider, model, primaryModel, fallbackUsed, fallbackReason },
           })}\n\n`,
         );
 
@@ -862,6 +864,7 @@ export function createApp(options: CreateAppOptions = {}) {
             `data: ${JSON.stringify({
               done: true,
               meta: {
+                provider,
                 model,
                 primaryModel,
                 fallbackUsed,
@@ -910,7 +913,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       if (extraContext) {
-        contextText += `\n\n<untrusted_artifact_logs>\n${extraContext}\n</untrusted_artifact_logs>`;
+        contextText += `\n\n<untrusted_artifact_logs>\n${neutralizeFenceTags(extraContext)}\n</untrusted_artifact_logs>`;
       }
 
       try {

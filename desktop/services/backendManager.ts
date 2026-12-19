@@ -36,7 +36,11 @@ function redactSecrets(line: string, secrets: string[]): string {
       clean = clean.split(secret).join("[REDACTED]");
     }
   }
-  return clean.replace(/AIza[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]");
+  return clean
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]")
+    .replace(/\bsk-[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]")
+    .replace(/\bghp_[0-9A-Za-z]{20,}/g, "[REDACTED_TOKEN]")
+    .replace(/\bBearer\s+[0-9A-Za-z._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]");
 }
 
 function rotateLogIfOversized(logFilePath: string): void {

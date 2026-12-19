@@ -873,7 +873,7 @@ export const pgRepository: CyberTraceRepository = {
               "Your CyberTrace invitation is suspended. Contact your organization administrator.",
             );
           }
-          if (emailVerified === false) {
+          if (emailVerified !== true) {
             throw new DomainError(
               403,
               "email_verification_required",
@@ -1438,9 +1438,17 @@ export const pgRepository: CyberTraceRepository = {
   async verifyEvidence(orgId, evidenceCode, observedSha256, actor) {
     return wrapDb(async () => {
       return db.transaction(async (tx) => {
-        const [item] = await tx
-          .select()
+        const [joined] = await tx
+          .select({ item: evidenceItems })
           .from(evidenceItems)
+          .innerJoin(
+            cases,
+            and(
+              eq(evidenceItems.caseId, cases.id),
+              eq(cases.organizationId, orgId),
+              eq(cases.isDeleted, false),
+            ),
+          )
           .where(
             and(
               eq(evidenceItems.organizationId, orgId),
@@ -1448,6 +1456,7 @@ export const pgRepository: CyberTraceRepository = {
             ),
           )
           .limit(1);
+        const item = joined?.item;
         if (!item) return null;
 
         const now = new Date();
@@ -1500,9 +1509,17 @@ export const pgRepository: CyberTraceRepository = {
   async addCustodyEntry(orgId, evidenceCode, { action, custodian, notes }, actor) {
     return wrapDb(async () => {
       return db.transaction(async (tx) => {
-        const [item] = await tx
-          .select()
+        const [joined] = await tx
+          .select({ item: evidenceItems })
           .from(evidenceItems)
+          .innerJoin(
+            cases,
+            and(
+              eq(evidenceItems.caseId, cases.id),
+              eq(cases.organizationId, orgId),
+              eq(cases.isDeleted, false),
+            ),
+          )
           .where(
             and(
               eq(evidenceItems.organizationId, orgId),
@@ -1510,6 +1527,7 @@ export const pgRepository: CyberTraceRepository = {
             ),
           )
           .limit(1);
+        const item = joined?.item;
         if (!item) return null;
 
         const now = new Date();
@@ -1637,9 +1655,17 @@ export const pgRepository: CyberTraceRepository = {
   async updateEvent(orgId, eventCode, data, actor) {
     return wrapDb(async () => {
       return db.transaction(async (tx) => {
-        const [existing] = await tx
-          .select()
+        const [joined] = await tx
+          .select({ item: timelineEvents })
           .from(timelineEvents)
+          .innerJoin(
+            cases,
+            and(
+              eq(timelineEvents.caseId, cases.id),
+              eq(cases.organizationId, orgId),
+              eq(cases.isDeleted, false),
+            ),
+          )
           .where(
             and(
               eq(timelineEvents.organizationId, orgId),
@@ -1647,6 +1673,7 @@ export const pgRepository: CyberTraceRepository = {
             ),
           )
           .limit(1);
+        const existing = joined?.item;
         if (!existing) return null;
 
         const patch: Partial<typeof timelineEvents.$inferInsert> = {};
@@ -1881,8 +1908,15 @@ export const pgRepository: CyberTraceRepository = {
           .limit(1);
         if (!existing) return null;
 
-        // Prevent an Admin from demoting the last remaining Admin in the org
-        if (updates.rbacRole && existing.rbacRole === "Admin" && updates.rbacRole !== "Admin") {
+        // Prevent an Admin from demoting or suspending the last remaining active Admin in the org
+        const nextRole = updates.rbacRole ?? existing.rbacRole;
+        const nextStatus = updates.status ?? existing.status;
+        const losesActiveAdminAccess =
+          existing.rbacRole === "Admin" &&
+          existing.status !== "Suspended" &&
+          (nextRole !== "Admin" || nextStatus === "Suspended");
+
+        if (losesActiveAdminAccess) {
           const admins = await tx
             .select()
             .from(organizationMembers)
@@ -1892,11 +1926,16 @@ export const pgRepository: CyberTraceRepository = {
                 eq(organizationMembers.rbacRole, "Admin"),
               ),
             );
-          if (admins.length <= 1) {
+          const otherActiveAdmins = admins.filter(
+            (admin) => admin.id !== existing.id && admin.status !== "Suspended",
+          );
+          if (otherActiveAdmins.length === 0) {
             throw new DomainError(
               400,
               "last_admin",
-              "Cannot demote the last remaining Admin in this organization.",
+              nextRole !== "Admin"
+                ? "Cannot demote the last remaining active Admin in this organization."
+                : "Cannot suspend the last remaining active Admin in this organization.",
             );
           }
         }
@@ -2067,6 +2106,21 @@ export const pgRepository: CyberTraceRepository = {
             2,
           ).slice(0, 30000);
         }
+        return JSON.stringify(
+          {
+            scope: "case_not_found",
+            requestedCaseId: normalized,
+            requestedCaseNotFound: true,
+            note: "The requested case was not found in the active organization or has been removed. Do not attribute other cases to this identifier.",
+            case: null,
+            evidence: [],
+            eventsAndFindings: [],
+            auditHistory: [],
+            teamMembers: teamSummary,
+          },
+          null,
+          2,
+        );
       }
 
       const workspacePayload = {
