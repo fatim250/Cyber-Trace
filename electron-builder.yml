@@ -3,6 +3,7 @@ productName: CyberTrace
 copyright: Copyright © 2026 CyberTrace Security
 asar: false
 compression: normal
+publish: null
 
 directories:
   output: release

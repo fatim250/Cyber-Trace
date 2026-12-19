@@ -169,4 +169,27 @@ describe("Desktop ConfigStore & BackendManager Runtime", () => {
     assert.ok(statuses.includes("ready"));
     assert.ok(statuses.includes("stopped"));
   });
+
+  it("disables implicit Electron Builder publishing across scripts and config", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
+      version: string;
+      scripts: Record<string, string>;
+    };
+    for (const scriptName of ["dist:dir", "dist:linux", "dist:win"]) {
+      const cmd = pkg.scripts[scriptName] || "";
+      assert.ok(
+        cmd.includes("--publish never"),
+        `Expected ${scriptName} to include --publish never, got: ${cmd}`,
+      );
+    }
+
+    const builderYml = fs.readFileSync(path.resolve("electron-builder.yml"), "utf8");
+    assert.match(builderYml, /^publish:\s*null\s*$/m);
+
+    const workflowYml = fs.readFileSync(path.resolve(".github/workflows/release.yml"), "utf8");
+    assert.match(workflowYml, /^permissions:\s*\n\s+contents:\s*read/m);
+    assert.match(workflowYml, /publish-release:[\s\S]*?contents:\s*write/);
+    assert.match(workflowYml, /SHA256SUMS\.txt/);
+    assert.match(workflowYml, /softprops\/action-gh-release@v2/);
+  });
 });
